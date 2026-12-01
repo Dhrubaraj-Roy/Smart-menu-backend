@@ -1,0 +1,25 @@
+# Python / Virtualenv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Django local artifacts
+db.sqlite3
+db.sqlite3-journal
+staticfiles/
+media/
+
+# Testing / Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS
+.DS_Store
