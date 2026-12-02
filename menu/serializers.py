@@ -1,0 +1,147 @@
+from rest_framework import serializers
+
+from .models import Category, MenuItem, Restaurant
+
+
+class _AssignedChoicesMixin:
+    """Restrict relational field querysets to restaurants assigned to the staff user."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        request = self.context.get("request")
+        if request and request.user and request.user.is_authenticated:
+            if "restaurant" in self.fields:
+                self.fields["restaurant"].queryset = Restaurant.objects.filter(
+                    staff=request.user
+                ).distinct()
+            if "category" in self.fields:
+                self.fields["category"].queryset = (
+                    Category.objects.filter(restaurant__staff=request.user)
+                    .select_related("restaurant")
+                    .distinct()
+                )
+
+
+class StaffRestaurantSerializer(serializers.ModelSerializer):
+    """Read-only serializer for restaurants assigned to a staff member."""
+
+    class Meta:
+        model = Restaurant
+        fields = (
+            "id",
+            "name",
+            "slug",
+            "description",
+            "currency",
+            "is_active",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+
+class StaffCategorySerializer(_AssignedChoicesMixin, serializers.ModelSerializer):
+    """Serializer for managing categories within assigned restaurants."""
+
+    class Meta:
+        model = Category
+        fields = (
+            "id",
+            "restaurant",
+            "name",
+            "display_order",
+            "is_active",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "created_at", "updated_at")
+
+    def validate(self, attrs):
+        restaurant = attrs.get("restaurant") or (
+            self.instance.restaurant if self.instance else None
+        )
+        name = attrs.get("name") or (self.instance.name if self.instance else None)
+        if restaurant is not None and name is not None:
+            queryset = Category.objects.filter(restaurant=restaurant, name=name)
+            if self.instance is not None:
+                queryset = queryset.exclude(pk=self.instance.pk)
+            if queryset.exists():
+                raise serializers.ValidationError(
+                    {"name": "This restaurant already has a category with this name."}
+                )
+        return attrs
+
+
+class StaffMenuItemSerializer(_AssignedChoicesMixin, serializers.ModelSerializer):
+    """Serializer for managing menu items and daily availability."""
+
+    restaurant = serializers.PrimaryKeyRelatedField(
+        queryset=Restaurant.objects.all(),
+        required=False,
+    )
+
+    class Meta:
+        model = MenuItem
+        fields = (
+            "id",
+            "restaurant",
+            "category",
+            "name",
+            "description",
+            "price",
+            "dietary_type",
+            "is_available_today",
+            "is_special",
+            "is_active",
+            "display_order",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = ("id", "created_at", "updated_at")
+
+    def validate(self, attrs):
+        category = attrs.get("category") or (self.instance.category if self.instance else None)
+        restaurant = attrs.get("restaurant") or (
+            self.instance.restaurant if self.instance else None
+        )
+        name = attrs.get("name") or (self.instance.name if self.instance else None)
+
+        if category is not None and restaurant is None:
+            restaurant = category.restaurant
+            attrs["restaurant"] = restaurant
+
+        if (
+            category is not None
+            and restaurant is not None
+            and category.restaurant_id != restaurant.id
+        ):
+            raise serializers.ValidationError(
+                {"category": "Category must belong to the selected restaurant."}
+            )
+
+        if category is not None and name is not None:
+            queryset = MenuItem.objects.filter(category=category, name=name)
+            if self.instance is not None:
+                queryset = queryset.exclude(pk=self.instance.pk)
+            if queryset.exists():
+                raise serializers.ValidationError(
+                    {"name": "This category already has a menu item with this name."}
+                )
+
+        return attrs
+
+
+class MenuItemAvailabilitySerializer(serializers.Serializer):
+    """Optional explicit boolean payload for toggling dish availability."""
+
+    is_available_today = serializers.BooleanField(required=False)
+
+
+class BulkAvailabilitySerializer(serializers.Serializer):
+    """Payload for toggling availability across multiple menu items at once."""
+
+    item_ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        allow_empty=False,
+    )
+    is_available_today = serializers.BooleanField()

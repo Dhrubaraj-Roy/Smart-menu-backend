@@ -5,9 +5,10 @@ from .models import Category, MenuItem, Restaurant
 
 @admin.register(Restaurant)
 class RestaurantAdmin(admin.ModelAdmin):
-    list_display = ("name", "slug", "owner", "currency", "is_active", "created_at")
+    list_display = ("name", "slug", "currency", "is_active", "created_at")
     list_filter = ("is_active", "currency")
-    search_fields = ("name", "slug", "owner__username", "owner__email")
+    search_fields = ("name", "slug", "staff__username", "staff__email")
+    filter_horizontal = ("staff",)
     prepopulated_fields = {"slug": ("name",)}
 
 

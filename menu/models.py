@@ -27,10 +27,10 @@ def _generate_unique_slug(model_cls, name: str, instance_pk=None) -> str:
 class Restaurant(TimeStampedModel):
     """A restaurant whose daily menu is published via a unique QR slug."""
 
-    owner = models.ForeignKey(
+    staff = models.ManyToManyField(
         settings.AUTH_USER_MODEL,
-        on_delete=models.CASCADE,
         related_name="restaurants",
+        blank=True,
     )
     name = models.CharField(max_length=150)
     slug = models.SlugField(max_length=160, unique=True, blank=True)

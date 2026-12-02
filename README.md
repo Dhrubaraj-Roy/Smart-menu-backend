@@ -9,7 +9,7 @@ At a lot of local restaurants and student food spots, the menu on the table stay
 My goal with Smart Menu is to fix that small, everyday friction in a simple way:
 
 - **For customers:** Scan a QR code on the table and immediately see today's available food items—no app install, no PDF zooming, no guessing.
-- **For staff & owners:** Open a simple admin panel (from a phone or laptop) where a waiter or the restaurant founder can toggle which dishes are available for the day in a few seconds.
+- **For staff:** Open a simple staff dashboard (from a phone or laptop) where restaurant staff can add menu items and toggle which dishes are available for the day in a few seconds.
 
 I'm building this as a real, production-ready product for an actual client, while keeping the codebase clean and well-structured.
 
@@ -22,7 +22,7 @@ I'm building this as a real, production-ready product for an actual client, whil
 
 ### Why this stack?
 - **Django** gives a solid foundation out of the box—clean data modeling, migrations, authentication, and an admin interface that fits a restaurant workflow well.
-- **PostgreSQL on Neon** keeps the data reliable and synced across every waiter and customer device, without worrying about Render's ephemeral local storage wiping data on redeploys.
+- **PostgreSQL on Neon** keeps the data reliable and synced across every staff and customer device, without worrying about Render's ephemeral local storage wiping data on redeploys.
 - **Render** keeps deployment straightforward with environment-based configuration (`DATABASE_URL`, secret keys kept out of git).
 
 ## Local Setup
@@ -44,7 +44,7 @@ Currently setting up the backend foundation:
 
 - [x] Repository & project planning
 - [x] Django project setup & environment configuration
-- [x] Database schema (owners, restaurants, categories, menu items, daily availability)
-- [ ] Authentication & owner admin endpoints
+- [x] Database schema (staff, restaurants, categories, menu items, daily availability)
+- [x] Authentication & staff admin endpoints
 - [ ] Public QR menu endpoint for customers
 - [ ] Deployment to Render with Neon PostgreSQL
