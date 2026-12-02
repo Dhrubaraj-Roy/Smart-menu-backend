@@ -15,9 +15,16 @@ class RestaurantAdmin(admin.ModelAdmin):
 @admin.register(Category)
 class CategoryAdmin(admin.ModelAdmin):
     list_display = ("name", "restaurant", "display_order", "is_active")
-    list_filter = ("restaurant", "is_active")
+    list_filter = ("restaurant",)
     search_fields = ("name", "restaurant__name")
     ordering = ("restaurant", "display_order", "name")
+
+    def get_queryset(self, request):
+        return Category.with_active_status(super().get_queryset(request))
+
+    @admin.display(boolean=True, description="Active")
+    def is_active(self, obj: Category) -> bool:
+        return obj.is_active
 
 
 @admin.register(MenuItem)

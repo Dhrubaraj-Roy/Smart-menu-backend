@@ -106,6 +106,22 @@ class MenuSchemaTests(TestCase):
                 price=Decimal("190.00"),
             )
 
+    def test_category_is_active_follows_active_dishes(self):
+        self.assertFalse(self.starters.is_active)
+
+        dish = MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.starters,
+            name="Spring Roll",
+            price=Decimal("150.00"),
+            is_active=False,
+        )
+        self.assertFalse(self.starters.is_active)
+
+        dish.is_active = True
+        dish.save(update_fields=["is_active", "updated_at"])
+        self.assertTrue(self.starters.is_active)
+
 
 class StaffMenuAPITests(APITestCase):
     def setUp(self):
@@ -200,6 +216,12 @@ class StaffMenuAPITests(APITestCase):
             format="json",
         )
         self.assertEqual(created.status_code, status.HTTP_201_CREATED)
+        self.assertFalse(created.data["is_active"])
+
+        listed = self.client.get(reverse("staff-category-list"), {"restaurant": self.r1.id})
+        by_name = {c["name"]: c["is_active"] for c in listed.data}
+        self.assertTrue(by_name["Starters"])
+        self.assertFalse(by_name["Main Course"])
 
     def test_multiple_staff_in_same_restaurant_collaborate_while_others_blocked(self):
         # staff1a adds a menu item
@@ -276,3 +298,188 @@ class StaffMenuAPITests(APITestCase):
         self.item2.refresh_from_db()
         self.assertFalse(self.item1.is_available_today)
         self.assertTrue(self.item2.is_available_today)
+
+
+class PublicMenuAPITests(APITestCase):
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username="kitchen_staff",
+            email="kitchen@example.com",
+            password="StrongPassword!1",
+        )
+        self.restaurant = Restaurant.objects.create(
+            name="Spice Garden",
+            description="Fresh homestyle Indian food",
+            currency="INR",
+        )
+        self.restaurant.staff.add(self.staff)
+
+        self.starters = Category.objects.create(
+            restaurant=self.restaurant,
+            name="Starters",
+            display_order=1,
+        )
+        self.mains = Category.objects.create(
+            restaurant=self.restaurant,
+            name="Main Course",
+            display_order=2,
+        )
+        self.sold_out_cat = Category.objects.create(
+            restaurant=self.restaurant,
+            name="Desserts",
+            display_order=3,
+        )
+        self.archived_cat = Category.objects.create(
+            restaurant=self.restaurant,
+            name="Archived Drinks",
+            display_order=4,
+        )
+
+        self.veg_starter = MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.starters,
+            name="Paneer Tikka",
+            price=Decimal("240.00"),
+            dietary_type=MenuItem.DietaryType.VEG,
+            is_special=True,
+            is_available_today=True,
+        )
+        self.sold_out_starter = MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.starters,
+            name="Crispy Corn",
+            price=Decimal("180.00"),
+            dietary_type=MenuItem.DietaryType.VEG,
+            is_available_today=False,
+        )
+        self.archived_starter = MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.starters,
+            name="Old Soup",
+            price=Decimal("120.00"),
+            is_active=False,
+            is_available_today=True,
+        )
+        self.nonveg_main = MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.mains,
+            name="Butter Chicken",
+            price=Decimal("320.00"),
+            dietary_type=MenuItem.DietaryType.NON_VEG,
+            is_available_today=True,
+        )
+        MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.sold_out_cat,
+            name="Gulab Jamun",
+            price=Decimal("90.00"),
+            is_available_today=False,
+        )
+        MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.archived_cat,
+            name="Old Lassi",
+            price=Decimal("80.00"),
+            is_active=False,
+            is_available_today=True,
+        )
+
+        self.url = reverse("public-menu-detail", args=[self.restaurant.slug])
+
+    def test_public_menu_returns_available_today_and_all_active_dishes(self):
+        with self.assertNumQueries(3):
+            res = self.client.get(self.url)
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["name"], "Spice Garden")
+        self.assertEqual(res.data["slug"], "spice-garden")
+        self.assertEqual(res.data["currency"], "INR")
+
+        # Top section: only today's available dishes (excludes sold-out & archived)
+        today_categories = [c["name"] for c in res.data["available_today"]]
+        self.assertEqual(today_categories, ["Starters", "Main Course"])
+        self.assertEqual(
+            [i["name"] for i in res.data["available_today"][0]["items"]],
+            ["Paneer Tikka"],
+        )
+        self.assertEqual(
+            [i["name"] for i in res.data["available_today"][1]["items"]],
+            ["Butter Chicken"],
+        )
+
+        # Bottom section: all active dishes with availability flag (excludes archived)
+        all_categories = [c["name"] for c in res.data["all_dishes"]]
+        self.assertEqual(all_categories, ["Starters", "Main Course", "Desserts"])
+        starters_all = {
+            i["name"]: i["is_available_today"]
+            for i in res.data["all_dishes"][0]["items"]
+        }
+        self.assertEqual(
+            starters_all,
+            {"Crispy Corn": False, "Paneer Tikka": True},
+        )
+        self.assertEqual(
+            [i["name"] for i in res.data["all_dishes"][2]["items"]],
+            ["Gulab Jamun"],
+        )
+        self.assertFalse(res.data["all_dishes"][2]["items"][0]["is_available_today"])
+
+    def test_public_menu_returns_404_for_unknown_or_inactive_restaurant(self):
+        missing = self.client.get(reverse("public-menu-detail", args=["does-not-exist"]))
+        self.assertEqual(missing.status_code, status.HTTP_404_NOT_FOUND)
+
+        self.restaurant.is_active = False
+        self.restaurant.save(update_fields=["is_active", "updated_at"])
+        inactive = self.client.get(self.url)
+        self.assertEqual(inactive.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_public_menu_supports_dietary_special_and_search_filters(self):
+        veg_res = self.client.get(self.url, {"dietary_type": "VEG"})
+        self.assertEqual(veg_res.status_code, status.HTTP_200_OK)
+        self.assertEqual([c["name"] for c in veg_res.data["available_today"]], ["Starters"])
+        self.assertEqual([c["name"] for c in veg_res.data["all_dishes"]], ["Starters", "Desserts"])
+
+        special_res = self.client.get(self.url, {"is_special": "true"})
+        self.assertEqual(special_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [i["name"] for i in special_res.data["available_today"][0]["items"]],
+            ["Paneer Tikka"],
+        )
+
+        search_res = self.client.get(self.url, {"search": "butter"})
+        self.assertEqual(search_res.status_code, status.HTTP_200_OK)
+        self.assertEqual([c["name"] for c in search_res.data["available_today"]], ["Main Course"])
+        self.assertEqual([c["name"] for c in search_res.data["all_dishes"]], ["Main Course"])
+
+        bad_dietary = self.client.get(self.url, {"dietary_type": "INVALID"})
+        self.assertEqual(bad_dietary.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_staff_availability_toggle_updates_public_menu_immediately(self):
+        self.client.force_authenticate(user=self.staff)
+        toggle_url = reverse("staff-item-availability", args=[self.veg_starter.id])
+
+        # Mark Paneer Tikka unavailable: leaves available_today, stays in all_dishes
+        self.client.patch(toggle_url, {"is_available_today": False}, format="json")
+        self.client.force_authenticate(user=None)
+
+        after_off = self.client.get(self.url)
+        self.assertEqual(
+            [c["name"] for c in after_off.data["available_today"]],
+            ["Main Course"],
+        )
+        starters_all = {
+            i["name"]: i["is_available_today"]
+            for i in after_off.data["all_dishes"][0]["items"]
+        }
+        self.assertFalse(starters_all["Paneer Tikka"])
+
+        # Mark Paneer Tikka available again
+        self.client.force_authenticate(user=self.staff)
+        self.client.patch(toggle_url, {"is_available_today": True}, format="json")
+        self.client.force_authenticate(user=None)
+
+        after_on = self.client.get(self.url)
+        self.assertEqual(
+            [c["name"] for c in after_on.data["available_today"]],
+            ["Starters", "Main Course"],
+        )

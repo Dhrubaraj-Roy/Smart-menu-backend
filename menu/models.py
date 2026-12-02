@@ -60,7 +60,6 @@ class Category(TimeStampedModel):
     )
     name = models.CharField(max_length=100)
     display_order = models.PositiveIntegerField(default=0)
-    is_active = models.BooleanField(default=True)
 
     class Meta:
         verbose_name_plural = "categories"
@@ -71,6 +70,23 @@ class Category(TimeStampedModel):
                 name="unique_category_per_restaurant",
             )
         ]
+
+    @property
+    def is_active(self) -> bool:
+        """Return True automatically when at least one dish in this category is active."""
+        if hasattr(self, "has_active_items"):
+            return bool(self.has_active_items)
+        return self.items.filter(is_active=True).exists()
+
+    @classmethod
+    def with_active_status(cls, queryset=None):
+        """Annotate categories with whether any linked dish is active."""
+        base_qs = queryset if queryset is not None else cls.objects.all()
+        return base_qs.annotate(
+            has_active_items=models.Exists(
+                MenuItem.objects.filter(category=models.OuterRef("pk"), is_active=True)
+            )
+        )
 
     def __str__(self) -> str:
         return f"{self.restaurant.name} — {self.name}"

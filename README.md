@@ -8,7 +8,7 @@ At a lot of local restaurants and student food spots, the menu on the table stay
 
 My goal with Smart Menu is to fix that small, everyday friction in a simple way:
 
-- **For customers:** Scan a QR code on the table and immediately see today's available food items—no app install, no PDF zooming, no guessing.
+- **For customers:** Scan a QR code on the table to immediately see today's available dishes first, plus the full restaurant menu below—no app install, no PDF zooming, no guessing.
 - **For staff:** Open a simple staff dashboard (from a phone or laptop) where restaurant staff can add menu items and toggle which dishes are available for the day in a few seconds.
 
 I'm building this as a real, production-ready product for an actual client, while keeping the codebase clean and well-structured.
@@ -38,13 +38,22 @@ python manage.py runserver
 
 By default, local development uses SQLite when `DATABASE_URL` is empty. Set `DATABASE_URL` in `.env` to connect to your Neon PostgreSQL branch.
 
-## Project Status
+## API Overview
 
-Currently setting up the backend foundation:
+- **System:** `GET /api/health/` (database connectivity check)
+- **Authentication:** `POST /api/auth/login/`, `POST /api/auth/refresh/`, `GET, PATCH /api/auth/me/`, `POST /api/auth/change-password/`
+- **Staff Portal (`/api/staff/`, Bearer JWT):**
+  - `GET /api/staff/restaurants/` — assigned restaurants (managed by superuser in `/admin/`)
+  - `/api/staff/categories/` & `/api/staff/items/` — CRUD + filters
+  - `PATCH /api/staff/items/{id}/availability/` & `POST /api/staff/items/bulk-availability/` — toggle daily availability
+- **Public QR Menu (`AllowAny`):**
+  - `GET /api/menu/<slug>/` — returns `available_today` and `all_dishes` grouped by category (supports `?dietary_type=`, `?is_special=`, `?search=`)
+
+## Project Status
 
 - [x] Repository & project planning
 - [x] Django project setup & environment configuration
 - [x] Database schema (staff, restaurants, categories, menu items, daily availability)
 - [x] Authentication & staff admin endpoints
-- [ ] Public QR menu endpoint for customers
+- [x] Public QR menu endpoint for customers
 - [ ] Deployment to Render with Neon PostgreSQL

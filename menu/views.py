@@ -1,16 +1,19 @@
-from django.db.models import Q
+from django.db.models import Prefetch, Q
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from .models import Category, MenuItem, Restaurant
 from .permissions import IsRestaurantStaff
 from .serializers import (
     BulkAvailabilitySerializer,
     MenuItemAvailabilitySerializer,
+    PublicRestaurantMenuSerializer,
     StaffCategorySerializer,
     StaffMenuItemSerializer,
     StaffRestaurantSerializer,
@@ -40,6 +43,28 @@ def _parse_int_param(params, key: str) -> int | None:
         raise ValidationError({key: f"'{key}' must be a valid integer."}) from exc
 
 
+def _apply_common_item_filters(queryset, params):
+    """Apply shared optional dietary, special, and search filters to MenuItem querysets."""
+    if dietary_type := params.get("dietary_type"):
+        if dietary_type not in MenuItem.DietaryType.values:
+            raise ValidationError(
+                {
+                    "dietary_type": (
+                        f"Invalid choice '{dietary_type}'. "
+                        f"Expected one of: {', '.join(MenuItem.DietaryType.values)}."
+                    )
+                }
+            )
+        queryset = queryset.filter(dietary_type=dietary_type)
+    if (special := _parse_bool_param(params.get("is_special"))) is not None:
+        queryset = queryset.filter(is_special=special)
+    if search := params.get("search"):
+        queryset = queryset.filter(
+            Q(name__icontains=search) | Q(description__icontains=search)
+        )
+    return queryset
+
+
 class StaffRestaurantViewSet(viewsets.ReadOnlyModelViewSet):
     """Read-only endpoints for restaurants assigned to the authenticated staff user."""
 
@@ -57,7 +82,7 @@ class StaffCategoryViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated, IsRestaurantStaff]
 
     def get_queryset(self):
-        queryset = (
+        queryset = Category.with_active_status(
             Category.objects.filter(restaurant__staff=self.request.user)
             .select_related("restaurant")
             .distinct()
@@ -85,20 +110,11 @@ class StaffMenuItemViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(restaurant_id=restaurant_id)
         if (category_id := _parse_int_param(params, "category")) is not None:
             queryset = queryset.filter(category_id=category_id)
-        if dietary_type := params.get("dietary_type"):
-            queryset = queryset.filter(dietary_type=dietary_type)
         if (available := _parse_bool_param(params.get("is_available_today"))) is not None:
             queryset = queryset.filter(is_available_today=available)
         if (active := _parse_bool_param(params.get("is_active"))) is not None:
             queryset = queryset.filter(is_active=active)
-        if (special := _parse_bool_param(params.get("is_special"))) is not None:
-            queryset = queryset.filter(is_special=special)
-        if search := params.get("search"):
-            queryset = queryset.filter(
-                Q(name__icontains=search) | Q(description__icontains=search)
-            )
-
-        return queryset
+        return _apply_common_item_filters(queryset, params)
 
     @action(detail=True, methods=["patch", "post"], url_path="availability")
     def availability(self, request, pk=None):
@@ -143,5 +159,56 @@ class StaffMenuItemViewSet(viewsets.ModelViewSet):
                 "updated_count": updated_count,
                 "is_available_today": is_available_today,
             },
+            status=status.HTTP_200_OK,
+        )
+
+
+class PublicMenuDetailView(APIView):
+    """Unauthenticated customer QR menu endpoint looked up by restaurant slug."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @staticmethod
+    def _category_group(category: Category, items: list[MenuItem]) -> dict:
+        return {
+            "id": category.id,
+            "name": category.name,
+            "display_order": category.display_order,
+            "items": items,
+        }
+
+    def get(self, request, slug: str):
+        restaurant = get_object_or_404(Restaurant, slug=slug, is_active=True)
+
+        active_items = MenuItem.objects.filter(
+            restaurant=restaurant,
+            is_active=True,
+        ).order_by("display_order", "name")
+        active_items = _apply_common_item_filters(active_items, request.query_params)
+
+        categories = (
+            Category.objects.filter(restaurant=restaurant)
+            .order_by("display_order", "name")
+            .prefetch_related(
+                Prefetch("items", queryset=active_items, to_attr="active_items")
+            )
+        )
+
+        available_today = []
+        all_dishes = []
+        for category in categories:
+            if not category.active_items:
+                continue
+            all_dishes.append(self._category_group(category, category.active_items))
+            today_items = [item for item in category.active_items if item.is_available_today]
+            if today_items:
+                available_today.append(self._category_group(category, today_items))
+
+        restaurant.available_today = available_today
+        restaurant.all_dishes = all_dishes
+
+        return Response(
+            PublicRestaurantMenuSerializer(restaurant).data,
             status=status.HTTP_200_OK,
         )

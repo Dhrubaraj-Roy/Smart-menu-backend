@@ -43,6 +43,8 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
 class StaffCategorySerializer(_AssignedChoicesMixin, serializers.ModelSerializer):
     """Serializer for managing categories within assigned restaurants."""
 
+    is_active = serializers.BooleanField(read_only=True)
+
     class Meta:
         model = Category
         fields = (
@@ -54,7 +56,7 @@ class StaffCategorySerializer(_AssignedChoicesMixin, serializers.ModelSerializer
             "created_at",
             "updated_at",
         )
-        read_only_fields = ("id", "created_at", "updated_at")
+        read_only_fields = ("id", "is_active", "created_at", "updated_at")
 
     def validate(self, attrs):
         restaurant = attrs.get("restaurant") or (
@@ -145,3 +147,49 @@ class BulkAvailabilitySerializer(serializers.Serializer):
         allow_empty=False,
     )
     is_available_today = serializers.BooleanField()
+
+
+class PublicMenuItemSerializer(serializers.ModelSerializer):
+    """Read-only dish representation exposed on the customer QR menu."""
+
+    class Meta:
+        model = MenuItem
+        fields = (
+            "id",
+            "name",
+            "description",
+            "price",
+            "dietary_type",
+            "is_available_today",
+            "is_special",
+            "display_order",
+        )
+        read_only_fields = fields
+
+
+class PublicCategorySerializer(serializers.Serializer):
+    """Read-only category grouping dishes for a customer menu section."""
+
+    id = serializers.IntegerField(read_only=True)
+    name = serializers.CharField(read_only=True)
+    display_order = serializers.IntegerField(read_only=True)
+    items = PublicMenuItemSerializer(many=True, read_only=True)
+
+
+class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
+    """Top-level customer QR menu with today's available dishes and full menu."""
+
+    available_today = PublicCategorySerializer(many=True, read_only=True)
+    all_dishes = PublicCategorySerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Restaurant
+        fields = (
+            "name",
+            "slug",
+            "description",
+            "currency",
+            "available_today",
+            "all_dishes",
+        )
+        read_only_fields = fields
