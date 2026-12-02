@@ -44,7 +44,7 @@ Currently setting up the backend foundation:
 
 - [x] Repository & project planning
 - [x] Django project setup & environment configuration
-- [ ] Database schema (menu items, categories, daily availability, staff roles)
-- [ ] Authentication & admin endpoints for waiters/owners
+- [x] Database schema (owners, restaurants, categories, menu items, daily availability)
+- [ ] Authentication & owner admin endpoints
 - [ ] Public QR menu endpoint for customers
 - [ ] Deployment to Render with Neon PostgreSQL

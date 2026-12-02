@@ -59,6 +59,8 @@ INSTALLED_APPS = [
     "corsheaders",
     # Local apps
     "core",
+    "accounts",
+    "menu",
 ]
 
 MIDDLEWARE = [
@@ -115,6 +117,8 @@ else:
     raise ImproperlyConfigured("DATABASE_URL must be set when DEBUG is False.")
 
 # Password validation
+AUTH_USER_MODEL = "accounts.User"
+
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
     {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},

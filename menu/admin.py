@@ -1,0 +1,37 @@
+from django.contrib import admin
+
+from .models import Category, MenuItem, Restaurant
+
+
+@admin.register(Restaurant)
+class RestaurantAdmin(admin.ModelAdmin):
+    list_display = ("name", "slug", "owner", "currency", "is_active", "created_at")
+    list_filter = ("is_active", "currency")
+    search_fields = ("name", "slug", "owner__username", "owner__email")
+    prepopulated_fields = {"slug": ("name",)}
+
+
+@admin.register(Category)
+class CategoryAdmin(admin.ModelAdmin):
+    list_display = ("name", "restaurant", "display_order", "is_active")
+    list_filter = ("restaurant", "is_active")
+    search_fields = ("name", "restaurant__name")
+    ordering = ("restaurant", "display_order", "name")
+
+
+@admin.register(MenuItem)
+class MenuItemAdmin(admin.ModelAdmin):
+    list_display = (
+        "name",
+        "restaurant",
+        "category",
+        "price",
+        "dietary_type",
+        "is_available_today",
+        "is_special",
+        "is_active",
+    )
+    list_filter = ("restaurant", "category", "dietary_type", "is_available_today", "is_active")
+    list_editable = ("is_available_today", "is_special", "is_active")
+    search_fields = ("name", "description", "restaurant__name", "category__name")
+    ordering = ("restaurant", "category", "display_order", "name")

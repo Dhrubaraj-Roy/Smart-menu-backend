@@ -23,3 +23,6 @@ htmlcov/
 
 # OS
 .DS_Store
+
+# Local build documentation (kept local only)
+BUILD_LOG.md

@@ -1,0 +1,149 @@
+from decimal import Decimal
+
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import MinValueValidator
+from django.db import models
+from django.utils.text import slugify
+
+from core.models import TimeStampedModel
+
+
+def _generate_unique_slug(model_cls, name: str, instance_pk=None) -> str:
+    """Return a unique slug derived from `name` for `model_cls`."""
+    base_slug = slugify(name) or "restaurant"
+    candidate = base_slug
+    counter = 2
+    queryset = model_cls.objects.all()
+    if instance_pk is not None:
+        queryset = queryset.exclude(pk=instance_pk)
+
+    while queryset.filter(slug=candidate).exists():
+        candidate = f"{base_slug}-{counter}"
+        counter += 1
+    return candidate
+
+
+class Restaurant(TimeStampedModel):
+    """A restaurant whose daily menu is published via a unique QR slug."""
+
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="restaurants",
+    )
+    name = models.CharField(max_length=150)
+    slug = models.SlugField(max_length=160, unique=True, blank=True)
+    description = models.TextField(blank=True)
+    currency = models.CharField(max_length=10, default="INR")
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+
+    def save(self, *args, **kwargs):
+        if not self.slug:
+            self.slug = _generate_unique_slug(Restaurant, self.name, self.pk)
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class Category(TimeStampedModel):
+    """A menu section (e.g. Starters, Main Course) within a restaurant."""
+
+    restaurant = models.ForeignKey(
+        Restaurant,
+        on_delete=models.CASCADE,
+        related_name="categories",
+    )
+    name = models.CharField(max_length=100)
+    display_order = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        verbose_name_plural = "categories"
+        ordering = ["display_order", "name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "name"],
+                name="unique_category_per_restaurant",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.restaurant.name} — {self.name}"
+
+
+class MenuItem(TimeStampedModel):
+    """An individual dish or beverage whose daily availability can be toggled."""
+
+    class DietaryType(models.TextChoices):
+        VEG = "VEG", "Veg"
+        NON_VEG = "NON_VEG", "Non-Veg"
+        VEGAN = "VEGAN", "Vegan"
+        EGG = "EGG", "Contains Egg"
+
+    restaurant = models.ForeignKey(
+        Restaurant,
+        on_delete=models.CASCADE,
+        related_name="menu_items",
+    )
+    category = models.ForeignKey(
+        Category,
+        on_delete=models.CASCADE,
+        related_name="items",
+    )
+    name = models.CharField(max_length=150)
+    description = models.TextField(blank=True)
+    price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    dietary_type = models.CharField(
+        max_length=10,
+        choices=DietaryType.choices,
+        default=DietaryType.VEG,
+    )
+    is_available_today = models.BooleanField(default=True)
+    is_special = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+    display_order = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        ordering = ["display_order", "name"]
+        indexes = [
+            models.Index(
+                fields=["restaurant", "is_active", "is_available_today"],
+                name="menu_item_public_idx",
+            )
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["category", "name"],
+                name="unique_item_per_category",
+            )
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.category_id and not self.restaurant_id:
+            self.restaurant = self.category.restaurant
+        if (
+            self.category_id
+            and self.restaurant_id
+            and self.category.restaurant_id != self.restaurant_id
+        ):
+            raise ValidationError(
+                {"category": "Category must belong to the selected restaurant."}
+            )
+
+    def save(self, *args, **kwargs):
+        if self.category_id and not self.restaurant_id:
+            self.restaurant = self.category.restaurant
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.restaurant.name})"
