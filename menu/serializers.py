@@ -1,6 +1,11 @@
+import re
+
 from rest_framework import serializers
 
 from .models import Category, MenuItem, Restaurant
+from .services.cloudinary_service import BRANDING_SLOTS
+
+_CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
 
 
 class _AssignedChoicesMixin:
@@ -23,7 +28,7 @@ class _AssignedChoicesMixin:
 
 
 class StaffRestaurantSerializer(serializers.ModelSerializer):
-    """Read-only serializer for restaurants assigned to a staff member."""
+    """Serializer for staff-managed restaurant profile (description, currency, branding)."""
 
     class Meta:
         model = Restaurant
@@ -34,10 +39,56 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
             "description",
             "currency",
             "is_active",
+            "logo_url",
+            "banner_desktop_url",
+            "banner_mobile_url",
+            "banner_alt",
             "created_at",
             "updated_at",
         )
-        read_only_fields = fields
+        read_only_fields = (
+            "id",
+            "name",
+            "slug",
+            "is_active",
+            "logo_url",
+            "banner_desktop_url",
+            "banner_mobile_url",
+            "created_at",
+            "updated_at",
+        )
+
+    def validate_description(self, value: str) -> str:
+        return value.strip()
+
+    def validate_banner_alt(self, value: str) -> str:
+        return value.strip()
+
+    def validate_currency(self, value: str) -> str:
+        normalized = value.strip().upper()
+        if not _CURRENCY_CODE_RE.fullmatch(normalized):
+            raise serializers.ValidationError(
+                "Currency must be a 3-letter ISO code (for example: INR, USD, EUR)."
+            )
+        return normalized
+
+
+class BrandingUploadSignatureSerializer(serializers.Serializer):
+    """Request payload for generating a signed Cloudinary upload signature."""
+
+    slot = serializers.ChoiceField(choices=tuple(BRANDING_SLOTS.keys()))
+
+
+class BrandingAssetCommitSerializer(serializers.Serializer):
+    """Request payload for saving a Cloudinary asset onto a restaurant branding slot."""
+
+    slot = serializers.ChoiceField(choices=tuple(BRANDING_SLOTS.keys()))
+    public_id = serializers.CharField(max_length=255)
+    version = serializers.IntegerField(min_value=1, required=False, allow_null=True)
+    banner_alt = serializers.CharField(max_length=200, required=False, allow_blank=True)
+
+    def validate_banner_alt(self, value: str) -> str:
+        return value.strip()
 
 
 class StaffCategorySerializer(_AssignedChoicesMixin, serializers.ModelSerializer):
@@ -189,6 +240,10 @@ class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
             "slug",
             "description",
             "currency",
+            "logo_url",
+            "banner_desktop_url",
+            "banner_mobile_url",
+            "banner_alt",
             "available_today",
             "all_dishes",
         )

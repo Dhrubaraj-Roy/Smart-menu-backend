@@ -1,7 +1,8 @@
+from django.db import transaction
 from django.db.models import Prefetch, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import status, viewsets
+from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -11,12 +12,23 @@ from rest_framework.views import APIView
 from .models import Category, MenuItem, Restaurant
 from .permissions import IsRestaurantStaff
 from .serializers import (
+    BrandingAssetCommitSerializer,
+    BrandingUploadSignatureSerializer,
     BulkAvailabilitySerializer,
     MenuItemAvailabilitySerializer,
     PublicRestaurantMenuSerializer,
     StaffCategorySerializer,
     StaffMenuItemSerializer,
     StaffRestaurantSerializer,
+)
+from .services.cloudinary_service import (
+    CloudinaryConfigurationError,
+    InvalidBrandingSlotError,
+    build_delivery_url,
+    create_branding_upload_signature,
+    destroy_asset,
+    get_slot_config,
+    validate_slot_public_id,
 )
 
 
@@ -65,14 +77,116 @@ def _apply_common_item_filters(queryset, params):
     return queryset
 
 
-class StaffRestaurantViewSet(viewsets.ReadOnlyModelViewSet):
-    """Read-only endpoints for restaurants assigned to the authenticated staff user."""
+class StaffRestaurantViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.UpdateModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Profile and branding endpoints for restaurants assigned to the authenticated staff user."""
 
     serializer_class = StaffRestaurantSerializer
     permission_classes = [IsAuthenticated, IsRestaurantStaff]
 
     def get_queryset(self):
         return Restaurant.objects.filter(staff=self.request.user).distinct()
+
+    @action(detail=True, methods=["post"], url_path="branding/upload-signature")
+    def branding_upload_signature(self, request, pk=None):
+        """Return a short-lived signed Cloudinary upload payload for one branding slot."""
+        restaurant = self.get_object()
+        serializer = BrandingUploadSignatureSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        slot = serializer.validated_data["slot"]
+        try:
+            payload = create_branding_upload_signature(restaurant.id, slot)
+        except CloudinaryConfigurationError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(payload, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["patch"], url_path="branding")
+    def update_branding(self, request, pk=None):
+        """Verify and save an uploaded Cloudinary asset onto a restaurant branding slot."""
+        restaurant = self.get_object()
+        serializer = BrandingAssetCommitSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        slot = serializer.validated_data["slot"]
+        raw_public_id = serializer.validated_data["public_id"]
+        version = serializer.validated_data.get("version")
+
+        try:
+            slot_config = get_slot_config(slot)
+            validated_public_id = validate_slot_public_id(restaurant.id, slot, raw_public_id)
+            delivery_url = build_delivery_url(validated_public_id, slot, version=version)
+        except ValueError as exc:
+            raise ValidationError({"public_id": str(exc)}) from exc
+        except CloudinaryConfigurationError as exc:
+            return Response(
+                {"detail": str(exc)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        url_field = slot_config["url_field"]
+        public_id_field = slot_config["public_id_field"]
+
+        with transaction.atomic():
+            locked_restaurant = Restaurant.objects.select_for_update().get(pk=restaurant.pk)
+            previous_public_id = getattr(locked_restaurant, public_id_field)
+
+            setattr(locked_restaurant, url_field, delivery_url)
+            setattr(locked_restaurant, public_id_field, validated_public_id)
+            update_fields = [url_field, public_id_field, "updated_at"]
+
+            if "banner_alt" in serializer.validated_data:
+                locked_restaurant.banner_alt = serializer.validated_data["banner_alt"]
+                update_fields.append("banner_alt")
+
+            locked_restaurant.save(update_fields=update_fields)
+
+            if previous_public_id and previous_public_id != validated_public_id:
+                transaction.on_commit(lambda pid=previous_public_id: destroy_asset(pid))
+
+        return Response(
+            StaffRestaurantSerializer(
+                locked_restaurant, context=self.get_serializer_context()
+            ).data,
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["delete"], url_path=r"branding/(?P<slot>[^/.]+)")
+    def delete_branding_slot(self, request, pk=None, slot: str = ""):
+        """Clear a restaurant branding slot and clean up the old Cloudinary asset."""
+        restaurant = self.get_object()
+        try:
+            slot_config = get_slot_config(slot)
+        except InvalidBrandingSlotError as exc:
+            raise ValidationError({"slot": str(exc)}) from exc
+
+        url_field = slot_config["url_field"]
+        public_id_field = slot_config["public_id_field"]
+
+        with transaction.atomic():
+            locked_restaurant = Restaurant.objects.select_for_update().get(pk=restaurant.pk)
+            previous_public_id = getattr(locked_restaurant, public_id_field)
+
+            setattr(locked_restaurant, url_field, "")
+            setattr(locked_restaurant, public_id_field, "")
+            locked_restaurant.save(update_fields=[url_field, public_id_field, "updated_at"])
+
+            if previous_public_id:
+                transaction.on_commit(lambda pid=previous_public_id: destroy_asset(pid))
+
+        return Response(
+            StaffRestaurantSerializer(
+                locked_restaurant, context=self.get_serializer_context()
+            ).data,
+            status=status.HTTP_200_OK,
+        )
 
 
 class StaffCategoryViewSet(viewsets.ModelViewSet):

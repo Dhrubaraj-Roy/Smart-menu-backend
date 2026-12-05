@@ -1,9 +1,13 @@
 from decimal import Decimal
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.db import IntegrityError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -483,3 +487,217 @@ class PublicMenuAPITests(APITestCase):
             [c["name"] for c in after_on.data["available_today"]],
             ["Starters", "Main Course"],
         )
+
+
+class StaffRestaurantProfileAPITests(APITestCase):
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username="owner",
+            email="owner@example.com",
+            password="strong-password-123",
+        )
+        self.other_staff = User.objects.create_user(
+            username="other_owner",
+            email="other@example.com",
+            password="strong-password-123",
+        )
+        self.restaurant = Restaurant.objects.create(
+            name="Gupchup Cafe & Restaurant",
+            description="Original description",
+            currency="INR",
+        )
+        self.restaurant.staff.add(self.staff)
+
+        self.other_restaurant = Restaurant.objects.create(name="Other Kitchen")
+        self.other_restaurant.staff.add(self.other_staff)
+
+        self.detail_url = reverse("staff-restaurant-detail", args=[self.restaurant.id])
+        self.signature_url = reverse(
+            "staff-restaurant-branding-upload-signature", args=[self.restaurant.id]
+        )
+        self.commit_branding_url = reverse(
+            "staff-restaurant-update-branding", args=[self.restaurant.id]
+        )
+        self.public_url = reverse("public-menu-detail", args=[self.restaurant.slug])
+
+    def test_staff_can_edit_description_currency_and_banner_alt_but_not_name_or_slug(self):
+        self.client.force_authenticate(user=self.staff)
+        res = self.client.patch(
+            self.detail_url,
+            {
+                "name": "Hacked Name",
+                "slug": "hacked-slug",
+                "description": "  Fresh Himalayan momos and street snacks.  ",
+                "currency": "usd",
+                "banner_alt": "  Cafe wall mural  ",
+            },
+            format="json",
+        )
+
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.restaurant.refresh_from_db()
+        self.assertEqual(self.restaurant.name, "Gupchup Cafe & Restaurant")
+        self.assertEqual(self.restaurant.slug, "gupchup-cafe-restaurant")
+        self.assertEqual(self.restaurant.description, "Fresh Himalayan momos and street snacks.")
+        self.assertEqual(self.restaurant.currency, "USD")
+        self.assertEqual(self.restaurant.banner_alt, "Cafe wall mural")
+
+        bad_currency = self.client.patch(self.detail_url, {"currency": "RUPEE"}, format="json")
+        self.assertEqual(bad_currency.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("currency", bad_currency.data)
+
+    def test_staff_cannot_create_or_delete_restaurant_or_access_unassigned_restaurant(self):
+        self.client.force_authenticate(user=self.staff)
+        create_res = self.client.post(
+            reverse("staff-restaurant-list"), {"name": "New Place"}, format="json"
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+        delete_res = self.client.delete(self.detail_url)
+        self.assertEqual(delete_res.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+        self.client.force_authenticate(user=self.other_staff)
+        self.assertEqual(
+            self.client.patch(self.detail_url, {"description": "Nope"}, format="json").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+        self.assertEqual(
+            self.client.post(self.signature_url, {"slot": "logo"}, format="json").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    @override_settings(
+        CLOUDINARY_CLOUD_NAME="",
+        CLOUDINARY_API_KEY="",
+        CLOUDINARY_API_SECRET="",
+    )
+    @patch("menu.services.cloudinary_service.cloudinary.config")
+    def test_upload_signature_returns_503_when_cloudinary_unconfigured(self, mock_sdk_config):
+        mock_sdk_config.return_value = type("Cfg", (), {"cloud_name": "", "api_key": "", "api_secret": ""})()
+        self.client.force_authenticate(user=self.staff)
+        res = self.client.post(self.signature_url, {"slot": "logo"}, format="json")
+        self.assertEqual(res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+
+    @override_settings(
+        CLOUDINARY_CLOUD_NAME="demo-cloud",
+        CLOUDINARY_API_KEY="demo-key",
+        CLOUDINARY_API_SECRET="demo-secret",
+        CLOUDINARY_FOLDER_PREFIX="smart-menu",
+    )
+    def test_signed_upload_commit_replacement_cleanup_and_delete_flow(self):
+        self.client.force_authenticate(user=self.staff)
+
+        sig_res = self.client.post(self.signature_url, {"slot": "logo"}, format="json")
+        self.assertEqual(sig_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(sig_res.data["cloud_name"], "demo-cloud")
+        self.assertEqual(sig_res.data["api_key"], "demo-key")
+        self.assertEqual(sig_res.data["folder"], f"smart-menu/restaurants/{self.restaurant.id}")
+        self.assertTrue(sig_res.data["public_id"].startswith("logo_"))
+        self.assertIn("signature", sig_res.data)
+
+        # Reject tampered public_id from another restaurant or wrong slot
+        tampered = self.client.patch(
+            self.commit_branding_url,
+            {
+                "slot": "logo",
+                "public_id": f"smart-menu/restaurants/{self.other_restaurant.id}/logo_abc123",
+            },
+            format="json",
+        )
+        self.assertEqual(tampered.status_code, status.HTTP_400_BAD_REQUEST)
+
+        wrong_slot = self.client.patch(
+            self.commit_branding_url,
+            {
+                "slot": "logo",
+                "public_id": f"smart-menu/restaurants/{self.restaurant.id}/banner_desktop_abc123",
+            },
+            format="json",
+        )
+        self.assertEqual(wrong_slot.status_code, status.HTTP_400_BAD_REQUEST)
+
+        first_public_id = f"smart-menu/restaurants/{self.restaurant.id}/logo_first123"
+        second_public_id = f"smart-menu/restaurants/{self.restaurant.id}/logo_second456"
+
+        with self.captureOnCommitCallbacks(execute=True):
+            commit_one = self.client.patch(
+                self.commit_branding_url,
+                {"slot": "logo", "public_id": first_public_id, "version": 100},
+                format="json",
+            )
+        self.assertEqual(commit_one.status_code, status.HTTP_200_OK)
+        self.assertIn("res.cloudinary.com/demo-cloud/image/upload/", commit_one.data["logo_url"])
+        self.assertIn(first_public_id, commit_one.data["logo_url"])
+
+        # Public menu immediately exposes Cloudinary branding URLs
+        public_res = self.client.get(self.public_url)
+        self.assertEqual(public_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(public_res.data["logo_url"], commit_one.data["logo_url"])
+
+        # Replacing asset destroys previous asset on commit
+        with (
+            patch("menu.services.cloudinary_service.cloudinary.uploader.destroy") as mock_destroy,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            mock_destroy.return_value = {"result": "ok"}
+            commit_two = self.client.patch(
+                self.commit_branding_url,
+                {"slot": "logo", "public_id": second_public_id, "version": 101},
+                format="json",
+            )
+        self.assertEqual(commit_two.status_code, status.HTTP_200_OK)
+        mock_destroy.assert_called_once()
+        self.assertEqual(mock_destroy.call_args.args[0], first_public_id)
+
+        # Removing slot clears DB fields and destroys asset
+        delete_slot_url = reverse(
+            "staff-restaurant-delete-branding-slot",
+            args=[self.restaurant.id, "logo"],
+        )
+        with (
+            patch("menu.services.cloudinary_service.cloudinary.uploader.destroy") as mock_destroy,
+            self.captureOnCommitCallbacks(execute=True),
+        ):
+            mock_destroy.return_value = {"result": "ok"}
+            del_res = self.client.delete(delete_slot_url)
+        self.assertEqual(del_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(del_res.data["logo_url"], "")
+        mock_destroy.assert_called_once()
+        self.assertEqual(mock_destroy.call_args.args[0], second_public_id)
+
+        bad_slot_url = reverse(
+            "staff-restaurant-delete-branding-slot",
+            args=[self.restaurant.id, "invalid_slot"],
+        )
+        self.assertEqual(self.client.delete(bad_slot_url).status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class MigrateGupchupBrandingCommandTests(TestCase):
+    def test_migrate_command_uploads_three_assets_and_optionally_deletes_local_folder(self):
+        gupchup = Restaurant.objects.create(name="Gupchup Cafe & Restaurant")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            source_dir = Path(tmpdir) / "gupchup"
+            source_dir.mkdir()
+            for filename in ("logo.jpg", "banner-desktop.jpg", "banner-mobile.jpg"):
+                (source_dir / filename).write_bytes(b"fake-image-bytes")
+
+            def fake_upload(_path, restaurant_id, slot):
+                pid = f"smart-menu/restaurants/{restaurant_id}/{slot}_migrated"
+                return f"https://res.cloudinary.com/demo/image/upload/{pid}", pid
+
+            with patch(
+                "menu.management.commands.migrate_gupchup_branding.upload_local_file_for_slot",
+                side_effect=fake_upload,
+            ):
+                call_command(
+                    "migrate_gupchup_branding",
+                    slug=gupchup.slug,
+                    source_dir=str(source_dir),
+                    delete_local=True,
+                )
+
+            gupchup.refresh_from_db()
+            self.assertIn("logo_migrated", gupchup.logo_url)
+            self.assertIn("banner_desktop_migrated", gupchup.banner_desktop_url)
+            self.assertIn("banner_mobile_migrated", gupchup.banner_mobile_url)
+            self.assertFalse(source_dir.exists())
