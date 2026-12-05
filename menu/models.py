@@ -37,6 +37,13 @@ class Restaurant(TimeStampedModel):
     description = models.TextField(blank=True)
     currency = models.CharField(max_length=10, default="INR")
     is_active = models.BooleanField(default=True)
+    logo_url = models.URLField(max_length=500, blank=True)
+    logo_public_id = models.CharField(max_length=255, blank=True)
+    banner_desktop_url = models.URLField(max_length=500, blank=True)
+    banner_desktop_public_id = models.CharField(max_length=255, blank=True)
+    banner_mobile_url = models.URLField(max_length=500, blank=True)
+    banner_mobile_public_id = models.CharField(max_length=255, blank=True)
+    banner_alt = models.CharField(max_length=200, blank=True)
 
     class Meta:
         ordering = ["name"]

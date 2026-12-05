@@ -10,6 +10,28 @@ class RestaurantAdmin(admin.ModelAdmin):
     search_fields = ("name", "slug", "staff__username", "staff__email")
     filter_horizontal = ("staff",)
     prepopulated_fields = {"slug": ("name",)}
+    fieldsets = (
+        (
+            None,
+            {
+                "fields": ("name", "slug", "description", "currency", "is_active", "staff"),
+            },
+        ),
+        (
+            "Branding (Cloudinary)",
+            {
+                "fields": (
+                    "logo_url",
+                    "logo_public_id",
+                    "banner_desktop_url",
+                    "banner_desktop_public_id",
+                    "banner_mobile_url",
+                    "banner_mobile_public_id",
+                    "banner_alt",
+                ),
+            },
+        ),
+    )
 
 
 @admin.register(Category)
