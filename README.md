@@ -1,31 +1,69 @@
-# Smart Menu — Backend
+# Smart Menu — Backend API
 
-Backend API for **Smart Menu**, a QR-based daily menu system built for restaurants so customers always know what is actually available before they order.
+> **Production Django 6 REST API** for **Smart Menu** — a multi-tenant, QR-based daily menu system built with Django REST Framework, SimpleJWT, PostgreSQL (Neon), WhiteNoise, and Gunicorn.
 
-## Why I'm Building This
+**Stack:** Python 3 · Django 6.1 · Django REST Framework 3.18 · SimpleJWT 5.5 · PostgreSQL (Neon) / SQLite (dev) · Gunicorn · WhiteNoise · Render  
+**Frontend Repository:** [smartmenu-forntend](https://github.com/Dhrubaraj-Roy/smartmenu-forntend)
 
-At a lot of local restaurants and student food spots, the menu on the table stays the same all year, even though the kitchen runs out of certain dishes or only serves specific items on a given day. Customers end up asking the staff what's available, or ordering something only to find out it's sold out.
+---
 
-My goal with Smart Menu is to fix that small, everyday friction in a simple way:
+## What Makes This Repository Production-Grade
 
-- **For customers:** Scan a QR code on the table to immediately see today's available dishes first, plus the full restaurant menu below—no app install, no PDF zooming, no guessing.
-- **For staff:** Open a simple staff dashboard (from a phone or laptop) where restaurant staff can add menu items and toggle which dishes are available for the day in a few seconds.
+A quick summary:
 
-I'm building this as a real, production-ready product for an actual client, while keeping the codebase clean and well-structured.
+| Engineering Pillar | How It Is Implemented in This Repo | Primary Evidence |
+| :--- | :--- | :--- |
+| **Fail-Closed Production Config** | `DJANGO_DEBUG` defaults to `False`. Startup aborts with `ImproperlyConfigured` if `DJANGO_SECRET_KEY` or `DATABASE_URL` is missing when `DEBUG=False`, and automatically disables the DRF Browsable API renderer. | [config/settings.py](config/settings.py) |
+| **TLS, Cookie & HSTS Hardening** | Behind Render's TLS proxy (`DEBUG=False`), enforces `SECURE_PROXY_SSL_HEADER`, `SECURE_SSL_REDIRECT`, `SESSION_COOKIE_SECURE`, `CSRF_COOKIE_SECURE`, 1-year HSTS (`INCLUDE_SUBDOMAINS`, `PRELOAD`), and `X-Content-Type-Options: nosniff`. | [config/settings.py](config/settings.py) |
+| **Multi-Tenant Isolation (Defense in Depth)** | Default-deny DRF permissions (`IsAuthenticated` + `JWTAuthentication`), object-level `IsRestaurantStaff` permission checks, user-scoped `get_queryset()`, and `_AssignedChoicesMixin` serializer filtering prevent cross-restaurant IDOR/mutations. | [menu/permissions.py](menu/permissions.py), [menu/views.py](menu/views.py), [menu/serializers.py](menu/serializers.py) |
+| **Database Integrity & Query Optimization** | Composite index `menu_item_public_idx` on `(restaurant, is_active, is_available_today)`, `UniqueConstraint`s per restaurant/category, `Prefetch` elimination of N+1 queries on public menus, SQL `Exists` annotations for `Category.is_active`, and single-query `UPDATE` for bulk toggles. | [menu/models.py](menu/models.py), [menu/views.py](menu/views.py) |
+| **Production Auth & Credential Security** | Custom `accounts.User` model locked in at initial migration (`AUTH_USER_MODEL`), username-or-email login, rotating JWT refresh tokens (`ROTATE_REFRESH_TOKENS=True`), and Django `AUTH_PASSWORD_VALIDATORS` enforcement on password change. | [accounts/models.py](accounts/models.py), [accounts/serializers.py](accounts/serializers.py) |
+| **Connection Pooling & Health Probes** | PostgreSQL via `psycopg` 3 + `dj-database-url` with `conn_max_age=600`, `conn_health_checks=True`, and enforced SSL in production; `GET /api/health/` verifies live DB connectivity (`200` / `503`). | [config/settings.py](config/settings.py), [core/views.py](core/views.py) |
+| **Automated Test Coverage** | **23 automated Django & DRF tests** verifying schema constraints, cross-tenant authorization boundaries, JWT login/refresh/password updates, single & bulk availability toggles, query validation, public menu grouping, and health checks. | [accounts/tests.py](accounts/tests.py), [menu/tests.py](menu/tests.py), [core/tests.py](core/tests.py) |
+| **Deterministic Build & Asset Pipeline** | Fail-fast `build.sh` (`set -o errexit`) installs pinned dependencies, collects hashed/compressed static assets via WhiteNoise (`CompressedManifestStaticFilesStorage`), and runs migrations before Gunicorn boots. | [build.sh](build.sh), [requirements.txt](requirements.txt) |
 
-## Tech Stack
+---
 
-- **Backend Framework:** Python & Django
-- **Database:** PostgreSQL (hosted on [Neon](https://neon.tech))
-- **Deployment:** [Render](https://render.com)
-- **Frontend:** Separate repository ([smartmenu-forntend](https://github.com/Dhrubaraj-Roy/smartmenu-forntend))
+## Problem & Domain Design
 
-### Why this stack?
-- **Django** gives a solid foundation out of the box—clean data modeling, migrations, authentication, and an admin interface that fits a restaurant workflow well.
-- **PostgreSQL on Neon** keeps the data reliable and synced across every staff and customer device, without worrying about Render's ephemeral local storage wiping data on redeploys.
-- **Render** keeps deployment straightforward with environment-based configuration (`DATABASE_URL`, secret keys kept out of git).
+At many restaurants, printed or PDF table menus stay static all year even when the kitchen sells out of dishes or changes daily specials. Smart Menu eliminates that friction with three clean interfaces backed by one PostgreSQL database:
 
-## Local Setup
+1. **Django Admin (`/admin/`)** — Reserved for the platform superuser to provision restaurants, create staff accounts, and assign multiple staff members to one or more restaurants.
+2. **Staff Portal API (`/api/auth/`, `/api/staff/`)** — Authenticated JWT endpoints consumed by the React frontend so staff can toggle `is_available_today` in seconds (single item or bulk), manage categories/dishes, and update their profile.
+3. **Public QR Menu API (`/api/menu/<slug>/`)** — Unauthenticated, read-only endpoint looked up by each restaurant's unique URL slug, returning `available_today` and `all_dishes` grouped by category with server-side dietary, special, and search filtering.
+
+---
+
+## Architecture & Tech Stack
+
+- **Modular Django Apps:**
+  - `core/` — Shared `TimeStampedModel` abstract base (`created_at`, `updated_at`) and `/api/health/` readiness endpoint.
+  - `accounts/` — Custom `User` model (`phone_number` + `AbstractUser`), username/email JWT login, profile management, and password change flow.
+  - `menu/` — `Restaurant` (unique collision-safe slug generation), `Category`, and `MenuItem` domain logic, tenant permissions, and optimized public/staff serializers.
+- **Database:** PostgreSQL hosted on [Neon](https://neon.tech) in production (`DATABASE_URL` with SSL + connection health checks); automatic SQLite fallback in local `DEBUG=True` mode when `DATABASE_URL` is blank.
+- **App Server & Hosting:** `gunicorn` on [Render](https://render.com), with `whitenoise` serving compressed manifest static files for Django Admin.
+
+---
+
+## API Overview
+
+| Scope | Method & Endpoint | Auth | Purpose |
+| :--- | :--- | :--- | :--- |
+| **System** | `GET /api/health/` | `AllowAny` | Verifies API and live database connectivity (`200` ok / `503` unavailable) |
+| **Auth** | `POST /api/auth/login/` | `AllowAny` | Authenticates by username or case-insensitive email; returns user + JWT pair |
+| **Auth** | `POST /api/auth/refresh/` | `AllowAny` | Rotates refresh token and issues a new 60-minute access token |
+| **Auth** | `GET, PATCH /api/auth/me/` | `Bearer JWT` | Reads or updates authenticated staff profile (`username` immutable) |
+| **Auth** | `POST /api/auth/change-password/` | `Bearer JWT` | Verifies current password and enforces `AUTH_PASSWORD_VALIDATORS` |
+| **Staff** | `GET /api/staff/restaurants/` | `Bearer JWT` | Lists restaurants assigned to the authenticated staff user |
+| **Staff** | `CRUD /api/staff/categories/` | `Bearer JWT` | Manages categories within assigned restaurants; dynamically annotates `is_active` |
+| **Staff** | `CRUD /api/staff/items/` | `Bearer JWT` | Manages dishes with `restaurant`, `category`, `is_available_today`, `is_active`, `dietary_type`, `is_special`, and `search` filters |
+| **Staff** | `PATCH / POST /api/staff/items/{id}/availability/` | `Bearer JWT` | Sets or flips `is_available_today` on a single dish (`update_fields` scoped) |
+| **Staff** | `POST /api/staff/items/bulk-availability/` | `Bearer JWT` | Bulk-updates `is_available_today` across assigned items in a single SQL `UPDATE` |
+| **Public** | `GET /api/menu/<slug>/` | `AllowAny` | Returns `available_today` and `all_dishes` grouped by category (`?dietary_type=`, `?is_special=`, `?search=`) |
+
+---
+
+## Local Setup & Verification
 
 ```bash
 python3 -m venv .venv
@@ -36,24 +74,39 @@ python manage.py migrate
 python manage.py runserver
 ```
 
-By default, local development uses SQLite when `DATABASE_URL` is empty. Set `DATABASE_URL` in `.env` to connect to your Neon PostgreSQL branch.
+- When `DATABASE_URL` is blank and `DJANGO_DEBUG=True`, Django uses local SQLite (`db.sqlite3`).
+- Set `DATABASE_URL` in `.env` to connect to a Neon PostgreSQL branch.
 
-## API Overview
+Run the automated test suite (runs cleanly against isolated test DB; pass `DATABASE_URL="" DJANGO_DEBUG=True` if testing offline without Neon network access):
 
-- **System:** `GET /api/health/` (database connectivity check)
-- **Authentication:** `POST /api/auth/login/`, `POST /api/auth/refresh/`, `GET, PATCH /api/auth/me/`, `POST /api/auth/change-password/`
-- **Staff Portal (`/api/staff/`, Bearer JWT):**
-  - `GET /api/staff/restaurants/` — assigned restaurants (managed by superuser in `/admin/`)
-  - `/api/staff/categories/` & `/api/staff/items/` — CRUD + filters
-  - `PATCH /api/staff/items/{id}/availability/` & `POST /api/staff/items/bulk-availability/` — toggle daily availability
-- **Public QR Menu (`AllowAny`):**
-  - `GET /api/menu/<slug>/` — returns `available_today` and `all_dishes` grouped by category (supports `?dietary_type=`, `?is_special=`, `?search=`)
+```bash
+python manage.py test
+# Found 23 test(s) — covers accounts, core health check, schema constraints, and tenant isolation
+```
+
+---
+
+## Production Deployment (Render + Neon)
+
+1. Provision a PostgreSQL database on **Neon** and copy the pooled `DATABASE_URL` (with `sslmode=require`).
+2. Create a **Render Web Service** connected to this repository:
+   - **Build Command:** `./build.sh`
+   - **Start Command:** `gunicorn config.wsgi:application`
+3. Configure required production environment variables:
+   - `DJANGO_DEBUG=False`
+   - `DJANGO_SECRET_KEY=<long-random-secret>`
+   - `DATABASE_URL=<neon-postgres-connection-string>`
+   - `DJANGO_ALLOWED_HOSTS=<your-api-domain>` (`RENDER_EXTERNAL_HOSTNAME` is also auto-added)
+   - `CORS_ALLOWED_ORIGINS=https://<your-frontend-domain>`
+   - `CSRF_TRUSTED_ORIGINS=https://<your-frontend-domain>`
+
+---
 
 ## Project Status
 
-- [x] Repository & project planning
-- [x] Django project setup & environment configuration
-- [x] Database schema (staff, restaurants, categories, menu items, daily availability)
-- [x] Authentication & staff admin endpoints
-- [x] Public QR menu endpoint for customers
-- [ ] Deployment to Render with Neon PostgreSQL
+- [x] Repository & architecture planning
+- [x] Fail-closed Django environment, security headers & WhiteNoise configuration
+- [x] Multi-tenant database schema (`User`, `Restaurant`, `Category`, `MenuItem`, constraints & indexes)
+- [x] JWT authentication (rotating refresh tokens), staff CRUD & bulk availability endpoints
+- [x] Optimized public QR menu endpoint with server-side filtering
+- [x] 23 automated Django/DRF unit & integration tests + Render `build.sh` pipeline
