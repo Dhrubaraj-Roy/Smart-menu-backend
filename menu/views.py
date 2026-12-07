@@ -17,6 +17,7 @@ from .serializers import (
     BulkAvailabilitySerializer,
     MenuItemAvailabilitySerializer,
     PublicRestaurantMenuSerializer,
+    RestaurantStatusSerializer,
     StaffCategorySerializer,
     StaffMenuItemSerializer,
     StaffRestaurantSerializer,
@@ -90,6 +91,26 @@ class StaffRestaurantViewSet(
 
     def get_queryset(self):
         return Restaurant.objects.filter(staff=self.request.user).distinct()
+
+    @action(detail=True, methods=["patch", "post"], url_path="status")
+    def toggle_status(self, request, pk=None):
+        """Set or flip `is_open` so staff can open or close the restaurant in one click."""
+        restaurant = self.get_object()
+        serializer = RestaurantStatusSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        with transaction.atomic():
+            locked_restaurant = Restaurant.objects.select_for_update().get(pk=restaurant.pk)
+            new_value = serializer.validated_data.get("is_open", not locked_restaurant.is_open)
+            locked_restaurant.is_open = new_value
+            locked_restaurant.save(update_fields=["is_open", "updated_at"])
+
+        return Response(
+            StaffRestaurantSerializer(
+                locked_restaurant, context=self.get_serializer_context()
+            ).data,
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=True, methods=["post"], url_path="branding/upload-signature")
     def branding_upload_signature(self, request, pk=None):

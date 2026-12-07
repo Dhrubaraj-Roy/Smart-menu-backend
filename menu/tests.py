@@ -398,6 +398,7 @@ class PublicMenuAPITests(APITestCase):
         self.assertEqual(res.data["name"], "Spice Garden")
         self.assertEqual(res.data["slug"], "spice-garden")
         self.assertEqual(res.data["currency"], "INR")
+        self.assertTrue(res.data["is_open"])
 
         # Top section: only today's available dishes (excludes sold-out & archived)
         today_categories = [c["name"] for c in res.data["available_today"]]
@@ -512,6 +513,7 @@ class StaffRestaurantProfileAPITests(APITestCase):
         self.other_restaurant.staff.add(self.other_staff)
 
         self.detail_url = reverse("staff-restaurant-detail", args=[self.restaurant.id])
+        self.status_url = reverse("staff-restaurant-toggle-status", args=[self.restaurant.id])
         self.signature_url = reverse(
             "staff-restaurant-branding-upload-signature", args=[self.restaurant.id]
         )
@@ -564,6 +566,48 @@ class StaffRestaurantProfileAPITests(APITestCase):
             self.client.post(self.signature_url, {"slot": "logo"}, format="json").status_code,
             status.HTTP_404_NOT_FOUND,
         )
+
+    def test_staff_can_toggle_restaurant_open_and_closed_in_one_click(self):
+        self.assertTrue(self.restaurant.is_open)
+
+        # Unauthenticated request rejected
+        self.assertEqual(
+            self.client.patch(self.status_url, {}, format="json").status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+
+        # Unassigned staff cannot toggle another restaurant's open/closed status
+        self.client.force_authenticate(user=self.other_staff)
+        self.assertEqual(
+            self.client.patch(self.status_url, {}, format="json").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Assigned staff flips True -> False with empty payload
+        self.client.force_authenticate(user=self.staff)
+        close_res = self.client.patch(self.status_url, {}, format="json")
+        self.assertEqual(close_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(close_res.data["is_open"])
+
+        self.restaurant.refresh_from_db()
+        self.assertFalse(self.restaurant.is_open)
+
+        # Public menu remains accessible (200 OK) and exposes is_open=False for customers
+        self.client.force_authenticate(user=None)
+        public_closed = self.client.get(self.public_url)
+        self.assertEqual(public_closed.status_code, status.HTTP_200_OK)
+        self.assertFalse(public_closed.data["is_open"])
+
+        # Assigned staff explicitly re-opens the restaurant
+        self.client.force_authenticate(user=self.staff)
+        open_res = self.client.post(self.status_url, {"is_open": True}, format="json")
+        self.assertEqual(open_res.status_code, status.HTTP_200_OK)
+        self.assertTrue(open_res.data["is_open"])
+
+        self.client.force_authenticate(user=None)
+        public_open = self.client.get(self.public_url)
+        self.assertEqual(public_open.status_code, status.HTTP_200_OK)
+        self.assertTrue(public_open.data["is_open"])
 
     @override_settings(
         CLOUDINARY_CLOUD_NAME="",

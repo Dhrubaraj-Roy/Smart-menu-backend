@@ -28,7 +28,7 @@ class _AssignedChoicesMixin:
 
 
 class StaffRestaurantSerializer(serializers.ModelSerializer):
-    """Serializer for staff-managed restaurant profile (description, currency, branding)."""
+    """Serializer for staff-managed restaurant profile (description, currency, status, branding)."""
 
     class Meta:
         model = Restaurant
@@ -39,6 +39,7 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
             "description",
             "currency",
             "is_active",
+            "is_open",
             "logo_url",
             "banner_desktop_url",
             "banner_mobile_url",
@@ -71,6 +72,12 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
                 "Currency must be a 3-letter ISO code (for example: INR, USD, EUR)."
             )
         return normalized
+
+
+class RestaurantStatusSerializer(serializers.Serializer):
+    """Optional explicit boolean payload for toggling restaurant open/closed status."""
+
+    is_open = serializers.BooleanField(required=False)
 
 
 class BrandingUploadSignatureSerializer(serializers.Serializer):
@@ -240,6 +247,8 @@ class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
             "slug",
             "description",
             "currency",
+            "is_open",
+            "updated_at",
             "logo_url",
             "banner_desktop_url",
             "banner_mobile_url",
