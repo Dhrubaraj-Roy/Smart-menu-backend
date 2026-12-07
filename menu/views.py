@@ -1,5 +1,9 @@
+from datetime import timedelta
+import hashlib
+
+from django.conf import settings
 from django.db import transaction
-from django.db.models import Prefetch, Q
+from django.db.models import F, Prefetch, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
@@ -9,13 +13,20 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Category, MenuItem, Restaurant
+from .models import (
+    Category,
+    DailyVisitorFingerprint,
+    MenuItem,
+    Restaurant,
+    RestaurantDailyStats,
+)
 from .permissions import IsRestaurantStaff
 from .serializers import (
     BrandingAssetCommitSerializer,
     BrandingUploadSignatureSerializer,
     BulkAvailabilitySerializer,
     MenuItemAvailabilitySerializer,
+    PublicMenuVisitSerializer,
     PublicRestaurantMenuSerializer,
     RestaurantStatusSerializer,
     StaffCategorySerializer,
@@ -78,7 +89,53 @@ def _apply_common_item_filters(queryset, params):
     return queryset
 
 
+_BOT_UA_MARKERS = (
+    "bot",
+    "crawler",
+    "spider",
+    "slurp",
+    "whatsapp",
+    "telegram",
+    "facebookexternalhit",
+    "preview",
+    "headless",
+    "lighthouse",
+    "curl/",
+    "python-requests",
+    "wget/",
+)
+
+
+def _is_bot_user_agent(user_agent: str) -> bool:
+    normalized = user_agent.strip().lower()
+    if not normalized:
+        return True
+    return any(marker in normalized for marker in _BOT_UA_MARKERS)
+
+
+def _extract_client_ip(request) -> str:
+    forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR", "")
+    if forwarded_for:
+        return forwarded_for.split(",")[0].strip()
+    return request.META.get("REMOTE_ADDR", "").strip()
+
+
+class _StaffActivityMixin:
+    """Lazily record staff engagement on assigned restaurants (at most once per hour)."""
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if request.user and request.user.is_authenticated:
+            now = timezone.now()
+            cutoff = now - timedelta(hours=1)
+            Restaurant.objects.filter(
+                Q(last_staff_active_at__isnull=True) | Q(last_staff_active_at__lt=cutoff),
+                staff=request.user,
+            ).update(last_staff_active_at=now)
+
+
 class StaffRestaurantViewSet(
+    _StaffActivityMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
     mixins.UpdateModelMixin,
@@ -210,7 +267,7 @@ class StaffRestaurantViewSet(
         )
 
 
-class StaffCategoryViewSet(viewsets.ModelViewSet):
+class StaffCategoryViewSet(_StaffActivityMixin, viewsets.ModelViewSet):
     """CRUD endpoints for categories within the staff user's assigned restaurants."""
 
     serializer_class = StaffCategorySerializer
@@ -227,7 +284,7 @@ class StaffCategoryViewSet(viewsets.ModelViewSet):
         return queryset
 
 
-class StaffMenuItemViewSet(viewsets.ModelViewSet):
+class StaffMenuItemViewSet(_StaffActivityMixin, viewsets.ModelViewSet):
     """CRUD and daily availability toggle endpoints for a restaurant's staff."""
 
     serializer_class = StaffMenuItemSerializer
@@ -347,3 +404,49 @@ class PublicMenuDetailView(APIView):
             PublicRestaurantMenuSerializer(restaurant).data,
             status=status.HTTP_200_OK,
         )
+
+
+class PublicMenuVisitView(APIView):
+    """Lightweight privacy-safe visit/QR-scan counter for public customer menus."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request, slug: str):
+        restaurant = get_object_or_404(Restaurant, slug=slug, is_active=True)
+        serializer = PublicMenuVisitSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user_agent = request.META.get("HTTP_USER_AGENT", "")
+        if _is_bot_user_agent(user_agent):
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
+        source = serializer.validated_data.get("source", "direct")
+        client_token = serializer.validated_data.get("client_token", "")
+        client_ip = _extract_client_ip(request)
+        today = timezone.localdate()
+
+        raw_identity = f"{settings.SECRET_KEY}:{today.isoformat()}:{client_ip}:{user_agent}:{client_token}"
+        visitor_hash = hashlib.sha256(raw_identity.encode("utf-8")).hexdigest()[:32]
+
+        with transaction.atomic():
+            _, is_new_visitor = DailyVisitorFingerprint.objects.get_or_create(
+                restaurant=restaurant,
+                date=today,
+                visitor_hash=visitor_hash,
+            )
+            RestaurantDailyStats.objects.get_or_create(restaurant=restaurant, date=today)
+
+            update_fields = {"total_visits": F("total_visits") + 1}
+            if is_new_visitor:
+                update_fields["unique_visitors"] = F("unique_visitors") + 1
+            if source == "qr":
+                update_fields["qr_scans"] = F("qr_scans") + 1
+            else:
+                update_fields["home_visits"] = F("home_visits") + 1
+
+            RestaurantDailyStats.objects.filter(restaurant=restaurant, date=today).update(
+                **update_fields
+            )
+
+        return Response(status=status.HTTP_204_NO_CONTENT)

@@ -234,6 +234,25 @@ class PublicCategorySerializer(serializers.Serializer):
     items = PublicMenuItemSerializer(many=True, read_only=True)
 
 
+class PublicMenuVisitSerializer(serializers.Serializer):
+    """Payload for recording a customer menu visit or QR scan."""
+
+    source = serializers.ChoiceField(
+        choices=("qr", "direct"),
+        default="direct",
+        required=False,
+    )
+    client_token = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+
+    def validate_client_token(self, value: str) -> str:
+        return value.strip()
+
+
 class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
     """Top-level customer QR menu with today's available dishes and full menu."""
 

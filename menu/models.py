@@ -4,6 +4,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.utils import timezone
 from django.utils.text import slugify
 
 from core.models import TimeStampedModel
@@ -38,6 +39,7 @@ class Restaurant(TimeStampedModel):
     currency = models.CharField(max_length=10, default="INR")
     is_active = models.BooleanField(default=True)
     is_open = models.BooleanField(default=True)
+    last_staff_active_at = models.DateTimeField(null=True, blank=True)
     logo_url = models.URLField(max_length=500, blank=True)
     logo_public_id = models.CharField(max_length=255, blank=True)
     banner_desktop_url = models.URLField(max_length=500, blank=True)
@@ -171,3 +173,61 @@ class MenuItem(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"{self.name} ({self.restaurant.name})"
+
+
+class RestaurantDailyStats(TimeStampedModel):
+    """Per-restaurant daily rollup of customer menu visits and QR scans."""
+
+    restaurant = models.ForeignKey(
+        Restaurant,
+        on_delete=models.CASCADE,
+        related_name="daily_stats",
+    )
+    date = models.DateField(default=timezone.localdate)
+    total_visits = models.PositiveIntegerField(default=0)
+    unique_visitors = models.PositiveIntegerField(default=0)
+    qr_scans = models.PositiveIntegerField(default=0)
+    home_visits = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        verbose_name = "restaurant daily stats"
+        verbose_name_plural = "restaurant daily stats"
+        ordering = ["-date", "-unique_visitors", "restaurant__name"]
+        indexes = [
+            models.Index(fields=["date", "restaurant"], name="daily_stats_date_rest_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "date"],
+                name="unique_restaurant_daily_stats",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.restaurant.name} ({self.date})"
+
+
+class DailyVisitorFingerprint(models.Model):
+    """Ephemeral 24-48h anonymized daily hash for deduplicating unique menu visitors."""
+
+    restaurant = models.ForeignKey(
+        Restaurant,
+        on_delete=models.CASCADE,
+        related_name="visitor_fingerprints",
+    )
+    date = models.DateField(default=timezone.localdate)
+    visitor_hash = models.CharField(max_length=32)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["date"], name="visitor_fp_date_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "date", "visitor_hash"],
+                name="unique_daily_visitor_fingerprint",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.restaurant_id}:{self.date}:{self.visitor_hash[:8]}"

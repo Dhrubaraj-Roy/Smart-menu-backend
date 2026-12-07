@@ -1,3 +1,4 @@
+from datetime import timedelta
 from decimal import Decimal
 import tempfile
 from pathlib import Path
@@ -9,10 +10,17 @@ from django.core.management import call_command
 from django.db import IntegrityError
 from django.test import TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from .models import Category, MenuItem, Restaurant
+from .models import (
+    Category,
+    DailyVisitorFingerprint,
+    MenuItem,
+    Restaurant,
+    RestaurantDailyStats,
+)
 
 User = get_user_model()
 
@@ -745,3 +753,149 @@ class MigrateGupchupBrandingCommandTests(TestCase):
             self.assertIn("banner_desktop_migrated", gupchup.banner_desktop_url)
             self.assertIn("banner_mobile_migrated", gupchup.banner_mobile_url)
             self.assertFalse(source_dir.exists())
+
+
+class MenuAnalyticsTests(APITestCase):
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username="analytics_staff",
+            email="analytics@example.com",
+            password="strong-password-123",
+        )
+        self.superuser = User.objects.create_superuser(
+            username="founder_admin",
+            email="founder@example.com",
+            password="strong-password-123",
+        )
+        self.restaurant = Restaurant.objects.create(name="Spice Garden")
+        self.restaurant.staff.add(self.staff)
+        self.other_restaurant = Restaurant.objects.create(name="Quiet Bistro")
+
+        self.visit_url = reverse("public-menu-visit", args=[self.restaurant.slug])
+        self.browser_ua = (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15"
+        )
+
+    def test_visit_endpoint_tracks_unique_visitors_qr_vs_home_and_ignores_bots(self):
+        # 1. First QR scan from customer 1
+        res1 = self.client.post(
+            self.visit_url,
+            {"source": "qr", "client_token": "tab-1"},
+            format="json",
+            HTTP_USER_AGENT=self.browser_ua,
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(res1.status_code, status.HTTP_204_NO_CONTENT)
+
+        # 2. Repeat visit from same customer/token increments total & qr_scans, not unique_visitors
+        res2 = self.client.post(
+            self.visit_url,
+            {"source": "qr", "client_token": "tab-1"},
+            format="json",
+            HTTP_USER_AGENT=self.browser_ua,
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(res2.status_code, status.HTTP_204_NO_CONTENT)
+
+        # 3. Second customer on same restaurant Wi-Fi IP with distinct client_token checking from home
+        res3 = self.client.post(
+            self.visit_url,
+            {"source": "direct", "client_token": "tab-2"},
+            format="json",
+            HTTP_USER_AGENT=self.browser_ua,
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(res3.status_code, status.HTTP_204_NO_CONTENT)
+
+        # 4. Bots and empty User-Agents are ignored cleanly without inflating counts
+        for bot_ua in ("", "WhatsApp/2.24.1 N", "Mozilla/5.0 (compatible; Googlebot/2.1)"):
+            bot_res = self.client.post(
+                self.visit_url,
+                {"source": "direct", "client_token": "bot-tok"},
+                format="json",
+                HTTP_USER_AGENT=bot_ua,
+            )
+            self.assertEqual(bot_res.status_code, status.HTTP_204_NO_CONTENT)
+
+        stats = RestaurantDailyStats.objects.get(
+            restaurant=self.restaurant,
+            date=timezone.localdate(),
+        )
+        self.assertEqual(stats.total_visits, 3)
+        self.assertEqual(stats.unique_visitors, 2)
+        self.assertEqual(stats.qr_scans, 2)
+        self.assertEqual(stats.home_visits, 1)
+
+        # Inactive restaurant returns 404
+        self.restaurant.is_active = False
+        self.restaurant.save(update_fields=["is_active", "updated_at"])
+        self.assertEqual(
+            self.client.post(
+                self.visit_url,
+                {"source": "direct"},
+                format="json",
+                HTTP_USER_AGENT=self.browser_ua,
+            ).status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+    def test_staff_activity_timestamp_updates_for_assigned_restaurants_only(self):
+        self.assertIsNone(self.restaurant.last_staff_active_at)
+        self.assertIsNone(self.other_restaurant.last_staff_active_at)
+
+        self.client.force_authenticate(user=self.staff)
+        res = self.client.get(reverse("staff-restaurant-list"))
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        self.restaurant.refresh_from_db()
+        self.other_restaurant.refresh_from_db()
+        self.assertIsNotNone(self.restaurant.last_staff_active_at)
+        self.assertIsNone(self.other_restaurant.last_staff_active_at)
+
+    def test_cleanup_command_and_django_admin_metrics_dashboard(self):
+        today = timezone.localdate()
+        old_date = today - timedelta(days=5)
+
+        DailyVisitorFingerprint.objects.create(
+            restaurant=self.restaurant,
+            date=old_date,
+            visitor_hash="oldhash123",
+        )
+        DailyVisitorFingerprint.objects.create(
+            restaurant=self.restaurant,
+            date=today,
+            visitor_hash="todayhash123",
+        )
+        RestaurantDailyStats.objects.create(
+            restaurant=self.restaurant,
+            date=today,
+            total_visits=12,
+            unique_visitors=9,
+            qr_scans=8,
+            home_visits=4,
+        )
+
+        # Admin dashboard renders summary metrics and prunes >2-day fingerprints
+        self.client.force_login(self.superuser)
+        stats_admin_res = self.client.get(reverse("admin:menu_restaurantdailystats_changelist"))
+        self.assertEqual(stats_admin_res.status_code, status.HTTP_200_OK)
+        self.assertContains(stats_admin_res, "9 unique visitors")
+        self.assertContains(stats_admin_res, "8 QR")
+        self.assertContains(stats_admin_res, "4 home")
+        self.assertFalse(DailyVisitorFingerprint.objects.filter(visitor_hash="oldhash123").exists())
+        self.assertTrue(DailyVisitorFingerprint.objects.filter(visitor_hash="todayhash123").exists())
+
+        restaurant_admin_res = self.client.get(reverse("admin:menu_restaurant_changelist"))
+        self.assertEqual(restaurant_admin_res.status_code, status.HTTP_200_OK)
+        self.assertContains(restaurant_admin_res, "Spice Garden")
+
+        # Management command also cleans older fingerprints cleanly
+        DailyVisitorFingerprint.objects.create(
+            restaurant=self.restaurant,
+            date=old_date,
+            visitor_hash="stalehash456",
+        )
+        call_command("cleanup_visitor_fingerprints", days=2)
+        self.assertFalse(
+            DailyVisitorFingerprint.objects.filter(visitor_hash="stalehash456").exists()
+        )

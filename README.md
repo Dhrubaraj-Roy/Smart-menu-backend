@@ -19,7 +19,7 @@ A quick summary:
 | **Database Integrity & Query Optimization** | Composite index `menu_item_public_idx` on `(restaurant, is_active, is_available_today)`, `UniqueConstraint`s per restaurant/category, `Prefetch` elimination of N+1 queries on public menus, SQL `Exists` annotations for `Category.is_active`, and single-query `UPDATE` for bulk toggles. | [menu/models.py](menu/models.py), [menu/views.py](menu/views.py) |
 | **Production Auth & Credential Security** | Custom `accounts.User` model locked in at initial migration (`AUTH_USER_MODEL`), username-or-email login, rotating JWT refresh tokens (`ROTATE_REFRESH_TOKENS=True`), and Django `AUTH_PASSWORD_VALIDATORS` enforcement on password change. | [accounts/models.py](accounts/models.py), [accounts/serializers.py](accounts/serializers.py) |
 | **Connection Pooling & Health Probes** | PostgreSQL via `psycopg` 3 + `dj-database-url` with `conn_max_age=600`, `conn_health_checks=True`, and enforced SSL in production; `GET /api/health/` verifies live DB connectivity (`200` / `503`). | [config/settings.py](config/settings.py), [core/views.py](core/views.py) |
-| **Automated Test Coverage** | **23 automated Django & DRF tests** verifying schema constraints, cross-tenant authorization boundaries, JWT login/refresh/password updates, single & bulk availability toggles, query validation, public menu grouping, and health checks. | [accounts/tests.py](accounts/tests.py), [menu/tests.py](menu/tests.py), [core/tests.py](core/tests.py) |
+| **Automated Test Coverage** | **32 automated Django & DRF tests** verifying schema constraints, cross-tenant authorization boundaries, JWT login/refresh/password updates, single & bulk availability toggles, restaurant open/close status, visit/QR analytics, admin metrics, and health checks. | [accounts/tests.py](accounts/tests.py), [menu/tests.py](menu/tests.py), [core/tests.py](core/tests.py) |
 | **Deterministic Build & Asset Pipeline** | Fail-fast `build.sh` (`set -o errexit`) installs pinned dependencies, collects hashed/compressed static assets via WhiteNoise (`CompressedManifestStaticFilesStorage`), and runs migrations before Gunicorn boots. | [build.sh](build.sh), [requirements.txt](requirements.txt) |
 
 ---
@@ -54,12 +54,15 @@ At many restaurants, printed or PDF table menus stay static all year even when t
 | **Auth** | `POST /api/auth/refresh/` | `AllowAny` | Rotates refresh token and issues a new 60-minute access token |
 | **Auth** | `GET, PATCH /api/auth/me/` | `Bearer JWT` | Reads or updates authenticated staff profile (`username` immutable) |
 | **Auth** | `POST /api/auth/change-password/` | `Bearer JWT` | Verifies current password and enforces `AUTH_PASSWORD_VALIDATORS` |
-| **Staff** | `GET /api/staff/restaurants/` | `Bearer JWT` | Lists restaurants assigned to the authenticated staff user |
+| **Staff** | `GET, PATCH /api/staff/restaurants/` | `Bearer JWT` | Lists or updates assigned restaurant profile (`description`, `currency`, `banner_alt`, `is_open`) |
+| **Staff** | `PATCH, POST /api/staff/restaurants/{id}/status/` | `Bearer JWT` | One-click toggle or explicit update of `is_open` (row-locked) |
+| **Staff** | `POST, PATCH, DELETE /api/staff/restaurants/{id}/branding/...` | `Bearer JWT` | Signed Cloudinary upload signatures, asset commit, and removal |
 | **Staff** | `CRUD /api/staff/categories/` | `Bearer JWT` | Manages categories within assigned restaurants; dynamically annotates `is_active` |
 | **Staff** | `CRUD /api/staff/items/` | `Bearer JWT` | Manages dishes with `restaurant`, `category`, `is_available_today`, `is_active`, `dietary_type`, `is_special`, and `search` filters |
 | **Staff** | `PATCH / POST /api/staff/items/{id}/availability/` | `Bearer JWT` | Sets or flips `is_available_today` on a single dish (`update_fields` scoped) |
 | **Staff** | `POST /api/staff/items/bulk-availability/` | `Bearer JWT` | Bulk-updates `is_available_today` across assigned items in a single SQL `UPDATE` |
-| **Public** | `GET /api/menu/<slug>/` | `AllowAny` | Returns `available_today` and `all_dishes` grouped by category (`?dietary_type=`, `?is_special=`, `?search=`) |
+| **Public** | `GET /api/menu/<slug>/` | `AllowAny` | Returns `is_open`, `available_today`, and `all_dishes` grouped by category (`?dietary_type=`, `?is_special=`, `?search=`) |
+| **Public** | `POST /api/menu/<slug>/visit/` | `AllowAny` | Privacy-safe daily unique visitor & QR scan rollup (`204 No Content`, bot-filtered) |
 
 ---
 
@@ -81,7 +84,7 @@ Run the automated test suite (runs cleanly against isolated test DB; pass `DATAB
 
 ```bash
 python manage.py test
-# Found 23 test(s) — covers accounts, core health check, schema constraints, and tenant isolation
+# Found 32 test(s) — covers accounts, core health check, schema constraints, analytics, and tenant isolation
 ```
 
 ---
@@ -109,4 +112,5 @@ python manage.py test
 - [x] Multi-tenant database schema (`User`, `Restaurant`, `Category`, `MenuItem`, constraints & indexes)
 - [x] JWT authentication (rotating refresh tokens), staff CRUD & bulk availability endpoints
 - [x] Optimized public QR menu endpoint with server-side filtering
-- [x] 23 automated Django/DRF unit & integration tests + Render `build.sh` pipeline
+- [x] Restaurant branding (Cloudinary), one-click open/close status, and Django Admin daily visit/QR analytics
+- [x] 32 automated Django/DRF unit & integration tests + Render `build.sh` pipeline
