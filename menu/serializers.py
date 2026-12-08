@@ -28,7 +28,18 @@ class _AssignedChoicesMixin:
 
 
 class StaffRestaurantSerializer(serializers.ModelSerializer):
-    """Serializer for staff-managed restaurant profile (description, currency, branding)."""
+    """Serializer for staff-managed restaurant profile (description, currency, status, branding)."""
+
+    subscription_tier = serializers.CharField(source="effective_tier", read_only=True)
+    plan_status = serializers.CharField(read_only=True)
+    plan_ended = serializers.BooleanField(read_only=True)
+    is_paid = serializers.BooleanField(source="is_paid_active", read_only=True)
+    has_active_subscription = serializers.BooleanField(source="has_pro_access", read_only=True)
+    is_on_trial = serializers.BooleanField(source="is_trial_active", read_only=True)
+    can_customize_branding = serializers.BooleanField(source="has_pro_access", read_only=True)
+    show_branding = serializers.BooleanField(source="should_show_branding", read_only=True)
+    max_categories = serializers.IntegerField(read_only=True, allow_null=True)
+    max_dishes = serializers.IntegerField(read_only=True, allow_null=True)
 
     class Meta:
         model = Restaurant
@@ -39,6 +50,20 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
             "description",
             "currency",
             "is_active",
+            "is_open",
+            "subscription_tier",
+            "plan_status",
+            "plan_ended",
+            "is_paid",
+            "has_active_subscription",
+            "is_on_trial",
+            "can_customize_branding",
+            "show_branding",
+            "max_categories",
+            "max_dishes",
+            "trial_started_at",
+            "trial_ends_at",
+            "subscription_expires_at",
             "logo_url",
             "banner_desktop_url",
             "banner_mobile_url",
@@ -51,6 +76,19 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
             "name",
             "slug",
             "is_active",
+            "subscription_tier",
+            "plan_status",
+            "plan_ended",
+            "is_paid",
+            "has_active_subscription",
+            "is_on_trial",
+            "can_customize_branding",
+            "show_branding",
+            "max_categories",
+            "max_dishes",
+            "trial_started_at",
+            "trial_ends_at",
+            "subscription_expires_at",
             "logo_url",
             "banner_desktop_url",
             "banner_mobile_url",
@@ -71,6 +109,12 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
                 "Currency must be a 3-letter ISO code (for example: INR, USD, EUR)."
             )
         return normalized
+
+
+class RestaurantStatusSerializer(serializers.Serializer):
+    """Optional explicit boolean payload for toggling restaurant open/closed status."""
+
+    is_open = serializers.BooleanField(required=False)
 
 
 class BrandingUploadSignatureSerializer(serializers.Serializer):
@@ -121,6 +165,13 @@ class StaffCategorySerializer(_AssignedChoicesMixin, serializers.ModelSerializer
             if queryset.exists():
                 raise serializers.ValidationError(
                     {"name": "This restaurant already has a category with this name."}
+                )
+
+        if self.instance is None and restaurant is not None:
+            limit = restaurant.max_categories
+            if limit is not None and restaurant.categories.count() >= limit:
+                raise serializers.ValidationError(
+                    {"non_field_errors": [restaurant.build_limit_message("categories")]}
                 )
         return attrs
 
@@ -181,6 +232,13 @@ class StaffMenuItemSerializer(_AssignedChoicesMixin, serializers.ModelSerializer
                     {"name": "This category already has a menu item with this name."}
                 )
 
+        if self.instance is None and restaurant is not None:
+            limit = restaurant.max_dishes
+            if limit is not None and restaurant.menu_items.count() >= limit:
+                raise serializers.ValidationError(
+                    {"non_field_errors": [restaurant.build_limit_message("dishes")]}
+                )
+
         return attrs
 
 
@@ -227,9 +285,31 @@ class PublicCategorySerializer(serializers.Serializer):
     items = PublicMenuItemSerializer(many=True, read_only=True)
 
 
+class PublicMenuVisitSerializer(serializers.Serializer):
+    """Payload for recording a customer menu visit, QR scan, or NFC tap."""
+
+    source = serializers.ChoiceField(
+        choices=("qr", "nfc", "direct"),
+        default="direct",
+        required=False,
+    )
+    client_token = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+
+    def validate_client_token(self, value: str) -> str:
+        return value.strip()
+
+
 class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
     """Top-level customer QR menu with today's available dishes and full menu."""
 
+    subscription_tier = serializers.CharField(source="effective_tier", read_only=True)
+    is_paid = serializers.BooleanField(source="is_paid_active", read_only=True)
+    show_branding = serializers.BooleanField(source="should_show_branding", read_only=True)
     available_today = PublicCategorySerializer(many=True, read_only=True)
     all_dishes = PublicCategorySerializer(many=True, read_only=True)
 
@@ -240,6 +320,11 @@ class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
             "slug",
             "description",
             "currency",
+            "is_open",
+            "subscription_tier",
+            "is_paid",
+            "show_branding",
+            "updated_at",
             "logo_url",
             "banner_desktop_url",
             "banner_mobile_url",
@@ -248,3 +333,10 @@ class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
             "all_dishes",
         )
         read_only_fields = fields
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not instance.has_pro_access:
+            for field in ("logo_url", "banner_desktop_url", "banner_mobile_url", "banner_alt"):
+                data[field] = ""
+        return data

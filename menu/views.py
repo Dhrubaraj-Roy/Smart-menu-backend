@@ -1,7 +1,13 @@
+from datetime import timedelta
+import hashlib
+
+from django.conf import settings
 from django.db import transaction
-from django.db.models import Prefetch, Q
+from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery
+from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.http import parse_etags
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -9,14 +15,23 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Category, MenuItem, Restaurant
+from .models import (
+    Category,
+    DailyVisitorFingerprint,
+    MenuItem,
+    Restaurant,
+    RestaurantDailyStats,
+    select_visible_menu_groups,
+)
 from .permissions import IsRestaurantStaff
 from .serializers import (
     BrandingAssetCommitSerializer,
     BrandingUploadSignatureSerializer,
     BulkAvailabilitySerializer,
     MenuItemAvailabilitySerializer,
+    PublicMenuVisitSerializer,
     PublicRestaurantMenuSerializer,
+    RestaurantStatusSerializer,
     StaffCategorySerializer,
     StaffMenuItemSerializer,
     StaffRestaurantSerializer,
@@ -29,6 +44,14 @@ from .services.cloudinary_service import (
     destroy_asset,
     get_slot_config,
     validate_slot_public_id,
+)
+from .services.menu_cache import (
+    build_etag_base,
+    build_public_menu_etag,
+    calculate_snapshot_ttl,
+    filter_menu_payload,
+    get_or_load_public_menu,
+    invalidate_public_menu_cache_many,
 )
 
 
@@ -55,29 +78,94 @@ def _parse_int_param(params, key: str) -> int | None:
         raise ValidationError({key: f"'{key}' must be a valid integer."}) from exc
 
 
+def _extract_item_filter_values(params):
+    """Validate and extract optional dietary, special, and search filters."""
+    dietary_type = params.get("dietary_type") or ""
+    if dietary_type and dietary_type not in MenuItem.DietaryType.values:
+        raise ValidationError(
+            {
+                "dietary_type": (
+                    f"Invalid choice '{dietary_type}'. "
+                    f"Expected one of: {', '.join(MenuItem.DietaryType.values)}."
+                )
+            }
+        )
+    special = _parse_bool_param(params.get("is_special"))
+    search = params.get("search") or ""
+    return dietary_type, special, search
+
+
 def _apply_common_item_filters(queryset, params):
     """Apply shared optional dietary, special, and search filters to MenuItem querysets."""
-    if dietary_type := params.get("dietary_type"):
-        if dietary_type not in MenuItem.DietaryType.values:
-            raise ValidationError(
-                {
-                    "dietary_type": (
-                        f"Invalid choice '{dietary_type}'. "
-                        f"Expected one of: {', '.join(MenuItem.DietaryType.values)}."
-                    )
-                }
-            )
+    dietary_type, special, search = _extract_item_filter_values(params)
+    if dietary_type:
         queryset = queryset.filter(dietary_type=dietary_type)
-    if (special := _parse_bool_param(params.get("is_special"))) is not None:
+    if special is not None:
         queryset = queryset.filter(is_special=special)
-    if search := params.get("search"):
+    if search:
         queryset = queryset.filter(
             Q(name__icontains=search) | Q(description__icontains=search)
         )
     return queryset
 
 
+_BOT_UA_MARKERS = (
+    "bot",
+    "crawler",
+    "spider",
+    "slurp",
+    "whatsapp",
+    "telegram",
+    "facebookexternalhit",
+    "preview",
+    "headless",
+    "lighthouse",
+    "curl/",
+    "python-requests",
+    "wget/",
+)
+
+
+def _is_bot_user_agent(user_agent: str) -> bool:
+    normalized = user_agent.strip().lower()
+    if not normalized:
+        return True
+    return any(marker in normalized for marker in _BOT_UA_MARKERS)
+
+
+def _extract_client_ip(request) -> str:
+    forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR", "")
+    if forwarded_for:
+        return forwarded_for.split(",")[0].strip()
+    return request.META.get("REMOTE_ADDR", "").strip()
+
+
+def _require_pro_branding(restaurant: Restaurant):
+    """Return a 403 response when a Free-plan restaurant tries to upload custom branding."""
+    if not restaurant.has_pro_access:
+        return Response(
+            {"detail": restaurant.build_limit_message("branding")},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    return None
+
+
+class _StaffActivityMixin:
+    """Lazily record staff engagement on assigned restaurants (at most once per hour)."""
+
+    def initial(self, request, *args, **kwargs):
+        super().initial(request, *args, **kwargs)
+        if request.user and request.user.is_authenticated:
+            now = timezone.now()
+            cutoff = now - timedelta(hours=1)
+            Restaurant.objects.filter(
+                Q(last_staff_active_at__isnull=True) | Q(last_staff_active_at__lt=cutoff),
+                staff=request.user,
+            ).update(last_staff_active_at=now)
+
+
 class StaffRestaurantViewSet(
+    _StaffActivityMixin,
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
     mixins.UpdateModelMixin,
@@ -91,10 +179,32 @@ class StaffRestaurantViewSet(
     def get_queryset(self):
         return Restaurant.objects.filter(staff=self.request.user).distinct()
 
+    @action(detail=True, methods=["patch", "post"], url_path="status")
+    def toggle_status(self, request, pk=None):
+        """Set or flip `is_open` so staff can open or close the restaurant in one click."""
+        restaurant = self.get_object()
+        serializer = RestaurantStatusSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        with transaction.atomic():
+            locked_restaurant = Restaurant.objects.select_for_update().get(pk=restaurant.pk)
+            new_value = serializer.validated_data.get("is_open", not locked_restaurant.is_open)
+            locked_restaurant.is_open = new_value
+            locked_restaurant.save(update_fields=["is_open", "updated_at"])
+
+        return Response(
+            StaffRestaurantSerializer(
+                locked_restaurant, context=self.get_serializer_context()
+            ).data,
+            status=status.HTTP_200_OK,
+        )
+
     @action(detail=True, methods=["post"], url_path="branding/upload-signature")
     def branding_upload_signature(self, request, pk=None):
         """Return a short-lived signed Cloudinary upload payload for one branding slot."""
         restaurant = self.get_object()
+        if denied := _require_pro_branding(restaurant):
+            return denied
         serializer = BrandingUploadSignatureSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -112,6 +222,8 @@ class StaffRestaurantViewSet(
     def update_branding(self, request, pk=None):
         """Verify and save an uploaded Cloudinary asset onto a restaurant branding slot."""
         restaurant = self.get_object()
+        if denied := _require_pro_branding(restaurant):
+            return denied
         serializer = BrandingAssetCommitSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -189,7 +301,7 @@ class StaffRestaurantViewSet(
         )
 
 
-class StaffCategoryViewSet(viewsets.ModelViewSet):
+class StaffCategoryViewSet(_StaffActivityMixin, viewsets.ModelViewSet):
     """CRUD endpoints for categories within the staff user's assigned restaurants."""
 
     serializer_class = StaffCategorySerializer
@@ -206,7 +318,7 @@ class StaffCategoryViewSet(viewsets.ModelViewSet):
         return queryset
 
 
-class StaffMenuItemViewSet(viewsets.ModelViewSet):
+class StaffMenuItemViewSet(_StaffActivityMixin, viewsets.ModelViewSet):
     """CRUD and daily availability toggle endpoints for a restaurant's staff."""
 
     serializer_class = StaffMenuItemSerializer
@@ -240,6 +352,12 @@ class StaffMenuItemViewSet(viewsets.ModelViewSet):
         new_value = serializer.validated_data.get(
             "is_available_today", not item.is_available_today
         )
+        if new_value and item.restaurant.would_exceed_free_availability_caps([item.id]):
+            return Response(
+                {"detail": item.restaurant.build_limit_message("availability")},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         item.is_available_today = new_value
         item.save(update_fields=["is_available_today", "updated_at"])
 
@@ -256,18 +374,37 @@ class StaffMenuItemViewSet(viewsets.ModelViewSet):
 
         item_ids = serializer.validated_data["item_ids"]
         is_available_today = serializer.validated_data["is_available_today"]
-        assigned_item_ids = list(
+        assigned_items = list(
             MenuItem.objects.filter(
                 restaurant__staff=request.user,
                 id__in=item_ids,
             )
-            .values_list("id", flat=True)
+            .select_related("restaurant")
             .distinct()
         )
+        if is_available_today:
+            items_by_restaurant: dict[int, tuple[Restaurant, list[int]]] = {}
+            for item in assigned_items:
+                rest_id = item.restaurant_id
+                if rest_id not in items_by_restaurant:
+                    items_by_restaurant[rest_id] = (item.restaurant, [])
+                items_by_restaurant[rest_id][1].append(item.id)
+            for restaurant_obj, rest_item_ids in items_by_restaurant.values():
+                if restaurant_obj.would_exceed_free_availability_caps(rest_item_ids):
+                    return Response(
+                        {"detail": restaurant_obj.build_limit_message("availability")},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+        assigned_item_ids = [item.id for item in assigned_items]
         updated_count = MenuItem.objects.filter(id__in=assigned_item_ids).update(
             is_available_today=is_available_today,
             updated_at=timezone.now(),
         )
+        if updated_count:
+            invalidate_public_menu_cache_many(
+                item.restaurant.slug for item in assigned_items
+            )
         return Response(
             {
                 "updated_count": updated_count,
@@ -292,14 +429,54 @@ class PublicMenuDetailView(APIView):
             "items": items,
         }
 
-    def get(self, request, slug: str):
-        restaurant = get_object_or_404(Restaurant, slug=slug, is_active=True)
+    @staticmethod
+    def _get_restaurant_with_etag_meta(slug: str) -> Restaurant | None:
+        category_agg = (
+            Category.objects.filter(restaurant_id=OuterRef("pk"))
+            .order_by()
+            .values("restaurant_id")
+        )
+        item_agg = (
+            MenuItem.objects.filter(restaurant_id=OuterRef("pk"))
+            .order_by()
+            .values("restaurant_id")
+        )
+        active_available_agg = (
+            MenuItem.objects.filter(
+                restaurant_id=OuterRef("pk"),
+                is_active=True,
+                is_available_today=True,
+            )
+            .order_by()
+            .values("restaurant_id")
+        )
+        return (
+            Restaurant.objects.annotate(
+                category_count=Subquery(category_agg.annotate(c=Count("id")).values("c")[:1]),
+                category_max_updated=Subquery(
+                    category_agg.annotate(m=Max("updated_at")).values("m")[:1]
+                ),
+                item_count=Subquery(item_agg.annotate(c=Count("id")).values("c")[:1]),
+                item_max_updated=Subquery(item_agg.annotate(m=Max("updated_at")).values("m")[:1]),
+                available_item_count=Subquery(
+                    active_available_agg.annotate(c=Count("id")).values("c")[:1]
+                ),
+            )
+            .filter(slug=slug, is_active=True)
+            .first()
+        )
 
+    @classmethod
+    def _load_snapshot(cls, slug: str) -> tuple[dict, int] | None:
+        restaurant = cls._get_restaurant_with_etag_meta(slug)
+        if restaurant is None:
+            return None
+
+        etag_base = build_etag_base(restaurant)
         active_items = MenuItem.objects.filter(
             restaurant=restaurant,
             is_active=True,
         ).order_by("display_order", "name")
-        active_items = _apply_common_item_filters(active_items, request.query_params)
 
         categories = (
             Category.objects.filter(restaurant=restaurant)
@@ -311,18 +488,102 @@ class PublicMenuDetailView(APIView):
 
         available_today = []
         all_dishes = []
-        for category in categories:
-            if not category.active_items:
-                continue
-            all_dishes.append(self._category_group(category, category.active_items))
-            today_items = [item for item in category.active_items if item.is_available_today]
+        groups = select_visible_menu_groups(
+            categories, restaurant.max_categories, restaurant.max_dishes
+        )
+
+        for category, visible_items in groups:
+            all_dishes.append(cls._category_group(category, visible_items))
+            today_items = [item for item in visible_items if item.is_available_today]
             if today_items:
-                available_today.append(self._category_group(category, today_items))
+                available_today.append(cls._category_group(category, today_items))
 
         restaurant.available_today = available_today
         restaurant.all_dishes = all_dishes
 
-        return Response(
-            PublicRestaurantMenuSerializer(restaurant).data,
-            status=status.HTTP_200_OK,
+        snapshot = {
+            "found": True,
+            "etag_base": etag_base,
+            "payload": PublicRestaurantMenuSerializer(restaurant).data,
+        }
+        return snapshot, calculate_snapshot_ttl(restaurant)
+
+    def get(self, request, slug: str):
+        dietary_type, special, search = _extract_item_filter_values(request.query_params)
+        snapshot = get_or_load_public_menu(slug, lambda: self._load_snapshot(slug))
+        if not snapshot.get("found"):
+            raise Http404("No Restaurant matches the given query.")
+
+        etag = build_public_menu_etag(
+            snapshot["etag_base"], dietary_type, special, search
         )
+        response_headers = {
+            "ETag": etag,
+            "Cache-Control": "no-cache",
+        }
+
+        if_none_match = request.META.get("HTTP_IF_NONE_MATCH", "")
+        if if_none_match:
+            client_etags = parse_etags(if_none_match)
+            if "*" in client_etags or etag in client_etags or f"W/{etag}" in client_etags:
+                return Response(
+                    status=status.HTTP_304_NOT_MODIFIED,
+                    headers=response_headers,
+                )
+
+        payload = filter_menu_payload(
+            snapshot["payload"], dietary_type, special, search
+        )
+        return Response(
+            payload,
+            status=status.HTTP_200_OK,
+            headers=response_headers,
+        )
+
+
+class PublicMenuVisitView(APIView):
+    """Lightweight privacy-safe visit/QR-scan counter for public customer menus."""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def post(self, request, slug: str):
+        restaurant = get_object_or_404(Restaurant, slug=slug, is_active=True)
+        serializer = PublicMenuVisitSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        user_agent = request.META.get("HTTP_USER_AGENT", "")
+        if _is_bot_user_agent(user_agent):
+            return Response(status=status.HTTP_204_NO_CONTENT)
+
+        source = serializer.validated_data.get("source", "direct")
+        client_token = serializer.validated_data.get("client_token", "")
+        client_ip = _extract_client_ip(request)
+        today = timezone.localdate()
+
+        raw_identity = f"{settings.SECRET_KEY}:{today.isoformat()}:{client_ip}:{user_agent}:{client_token}"
+        visitor_hash = hashlib.sha256(raw_identity.encode("utf-8")).hexdigest()[:32]
+
+        with transaction.atomic():
+            _, is_new_visitor = DailyVisitorFingerprint.objects.get_or_create(
+                restaurant=restaurant,
+                date=today,
+                visitor_hash=visitor_hash,
+            )
+            RestaurantDailyStats.objects.get_or_create(restaurant=restaurant, date=today)
+
+            update_fields = {"total_visits": F("total_visits") + 1}
+            if is_new_visitor:
+                update_fields["unique_visitors"] = F("unique_visitors") + 1
+            if source == "qr":
+                update_fields["qr_scans"] = F("qr_scans") + 1
+            elif source == "nfc":
+                update_fields["nfc_taps"] = F("nfc_taps") + 1
+            else:
+                update_fields["home_visits"] = F("home_visits") + 1
+
+            RestaurantDailyStats.objects.filter(restaurant=restaurant, date=today).update(
+                **update_fields
+            )
+
+        return Response(status=status.HTTP_204_NO_CONTENT)

@@ -1,12 +1,65 @@
+from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.utils import timezone
 from django.utils.text import slugify
 
 from core.models import TimeStampedModel
+
+
+def select_visible_menu_groups(categories, max_categories: int | None, max_dishes: int | None):
+    """Select active category/item slices respecting Free Plan 3-category and 15-dish caps.
+
+    Categories and items marked `is_available_today=True` are prioritized so staff can pick up
+    to 15 available dishes across 3 categories even when unavailable items remain stored.
+    """
+    non_empty = [
+        (category, list(getattr(category, "active_items", [])))
+        for category in categories
+        if getattr(category, "active_items", [])
+    ]
+    if max_categories is None and max_dishes is None:
+        return non_empty
+
+    if max_categories is not None:
+        order_index = {cat.id: idx for idx, (cat, _) in enumerate(non_empty)}
+        with_avail = [pair for pair in non_empty if any(i.is_available_today for i in pair[1])]
+        only_unavail = [pair for pair in non_empty if not any(i.is_available_today for i in pair[1])]
+        chosen = (with_avail + only_unavail)[:max_categories]
+        chosen.sort(key=lambda pair: order_index[pair[0].id])
+    else:
+        chosen = non_empty
+
+    if max_dishes is None:
+        return chosen
+
+    picked_ids_by_cat: dict[int, set[int]] = {cat.id: set() for cat, _ in chosen}
+    remaining = max_dishes
+
+    # Allocate budget to currently available dishes first, then fill with unavailable dishes
+    for avail_flag in (True, False):
+        if remaining <= 0:
+            break
+        for cat, items in chosen:
+            if remaining <= 0:
+                break
+            matching = [item for item in items if item.is_available_today is avail_flag]
+            take = matching[:remaining]
+            picked_ids_by_cat[cat.id].update(item.id for item in take)
+            remaining -= len(take)
+
+    selected = []
+    for cat, items in chosen:
+        picked_ids = picked_ids_by_cat[cat.id]
+        if not picked_ids:
+            continue
+        selected.append((cat, [item for item in items if item.id in picked_ids]))
+
+    return selected
 
 
 def _generate_unique_slug(model_cls, name: str, instance_pk=None) -> str:
@@ -27,6 +80,16 @@ def _generate_unique_slug(model_cls, name: str, instance_pk=None) -> str:
 class Restaurant(TimeStampedModel):
     """A restaurant whose daily menu is published via a unique QR slug."""
 
+    FREE_CATEGORY_LIMIT = 3
+    FREE_DISH_LIMIT = 15
+    TRIAL_DURATION_DAYS = 30
+
+    class SubscriptionTier(models.TextChoices):
+        FREE = "free", "Free Plan"
+        TRIAL = "trial", "30-Day Pro Trial"
+        MONTHLY = "monthly", "Monthly Pro Plan"
+        YEARLY = "yearly", "Yearly Pro Plan"
+
     staff = models.ManyToManyField(
         settings.AUTH_USER_MODEL,
         related_name="restaurants",
@@ -37,6 +100,21 @@ class Restaurant(TimeStampedModel):
     description = models.TextField(blank=True)
     currency = models.CharField(max_length=10, default="INR")
     is_active = models.BooleanField(default=True)
+    is_open = models.BooleanField(default=True)
+    subscription_tier = models.CharField(
+        max_length=20,
+        choices=SubscriptionTier.choices,
+        default=SubscriptionTier.FREE,
+    )
+    trial_started_at = models.DateTimeField(null=True, blank=True)
+    trial_ends_at = models.DateTimeField(null=True, blank=True)
+    subscription_expires_at = models.DateTimeField(null=True, blank=True)
+    branding_override = models.BooleanField(
+        null=True,
+        blank=True,
+        help_text='Optional manual override for the "Made by Dhruba" attribution tag.',
+    )
+    last_staff_active_at = models.DateTimeField(null=True, blank=True)
     logo_url = models.URLField(max_length=500, blank=True)
     logo_public_id = models.CharField(max_length=255, blank=True)
     banner_desktop_url = models.URLField(max_length=500, blank=True)
@@ -48,9 +126,134 @@ class Restaurant(TimeStampedModel):
     class Meta:
         ordering = ["name"]
 
+    @property
+    def is_trial_active(self) -> bool:
+        """Return True while on an unexpired 30-day free Pro trial."""
+        if self.subscription_tier != self.SubscriptionTier.TRIAL:
+            return False
+        if self.trial_ends_at is None:
+            return True
+        return self.trial_ends_at > timezone.now()
+
+    @property
+    def is_paid_active(self) -> bool:
+        """Return True while on an active paid Monthly or Yearly Pro plan."""
+        if self.subscription_tier not in (
+            self.SubscriptionTier.MONTHLY,
+            self.SubscriptionTier.YEARLY,
+        ):
+            return False
+        if self.subscription_expires_at is None:
+            return True
+        return self.subscription_expires_at > timezone.now()
+
+    @property
+    def has_pro_access(self) -> bool:
+        """Return True when unlimited Pro menu & branding features are active."""
+        return self.is_paid_active or self.is_trial_active
+
+    @property
+    def effective_tier(self) -> str:
+        """Return active tier, falling back to 'free' once a trial or paid plan expires."""
+        if self.is_paid_active or self.is_trial_active:
+            return self.subscription_tier
+        return self.SubscriptionTier.FREE
+
+    @property
+    def should_show_branding(self) -> bool:
+        """Keep attribution visible on Free and 30-day Free Pro Trial; hide on paid Pro."""
+        if self.branding_override is not None:
+            return self.branding_override
+        return not self.is_paid_active
+
+    @property
+    def max_categories(self) -> int | None:
+        return None if self.has_pro_access else self.FREE_CATEGORY_LIMIT
+
+    @property
+    def max_dishes(self) -> int | None:
+        return None if self.has_pro_access else self.FREE_DISH_LIMIT
+
+    @property
+    def plan_ended(self) -> bool:
+        """Return True when a prior 30-day trial or Pro plan has expired or been downgraded."""
+        return self.plan_status in ("trial_ended", "subscription_ended")
+
+    @property
+    def plan_status(self) -> str:
+        """Return descriptive status ('free', 'trial', 'trial_ended', 'monthly', 'yearly', 'subscription_ended')."""
+        if self.is_trial_active:
+            return self.SubscriptionTier.TRIAL
+        if self.is_paid_active:
+            return self.subscription_tier
+        if self.subscription_tier == self.SubscriptionTier.TRIAL or (
+            self.trial_started_at is not None or self.trial_ends_at is not None
+        ):
+            return "trial_ended"
+        if self.subscription_tier in (
+            self.SubscriptionTier.MONTHLY,
+            self.SubscriptionTier.YEARLY,
+        ) or self.subscription_expires_at is not None:
+            return "subscription_ended"
+        if self.categories.count() > self.FREE_CATEGORY_LIMIT or self.menu_items.count() > self.FREE_DISH_LIMIT:
+            return "subscription_ended"
+        return self.SubscriptionTier.FREE
+
+    def would_exceed_free_availability_caps(self, target_item_ids: list[int]) -> bool:
+        """Return True if marking `target_item_ids` available exceeds Free 3-category or 15-dish caps."""
+        if self.has_pro_access:
+            return False
+        resulting_qs = MenuItem.objects.filter(
+            restaurant=self,
+            is_active=True,
+        ).filter(models.Q(is_available_today=True) | models.Q(id__in=target_item_ids))
+
+        if self.max_dishes is not None and resulting_qs.count() > self.max_dishes:
+            return True
+        if (
+            self.max_categories is not None
+            and resulting_qs.values("category_id").distinct().count() > self.max_categories
+        ):
+            return True
+        return False
+
+    def build_limit_message(self, resource: str = "dishes") -> str:
+        """Return contextual Free-limit or ended-plan message for staff actions."""
+        if resource == "categories":
+            action_phrase = "add more categories"
+        elif resource == "availability":
+            action_phrase = "make more dishes available"
+        elif resource == "branding":
+            action_phrase = "upload custom logos or banners"
+        else:
+            action_phrase = "add more available dishes"
+
+        if self.plan_ended:
+            return (
+                f"Your Pro plan or 30-day free trial has ended. Subscribe to a Pro Plan to {action_phrase}."
+            )
+        return (
+            f"You're on the Free Plan (up to {self.FREE_CATEGORY_LIMIT} categories & "
+            f"{self.FREE_DISH_LIMIT} dishes). Subscribe to a Pro Plan to {action_phrase}."
+        )
+
+    def activate_pro_trial(self, days: int = TRIAL_DURATION_DAYS) -> None:
+        """Configure a 30-day free Pro trial starting now."""
+        now = timezone.now()
+        self.subscription_tier = self.SubscriptionTier.TRIAL
+        self.trial_started_at = now
+        self.trial_ends_at = now + timedelta(days=days)
+
     def save(self, *args, **kwargs):
         if not self.slug:
             self.slug = _generate_unique_slug(Restaurant, self.name, self.pk)
+        if self.subscription_tier == self.SubscriptionTier.TRIAL:
+            if self.trial_started_at is None:
+                self.trial_started_at = timezone.now()
+            if self.trial_ends_at is None:
+                self.trial_ends_at = self.trial_started_at + timedelta(
+                    days=self.TRIAL_DURATION_DAYS
+                )
         super().save(*args, **kwargs)
 
     def __str__(self) -> str:
@@ -170,3 +373,62 @@ class MenuItem(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"{self.name} ({self.restaurant.name})"
+
+
+class RestaurantDailyStats(TimeStampedModel):
+    """Per-restaurant daily rollup of customer menu visits and QR scans."""
+
+    restaurant = models.ForeignKey(
+        Restaurant,
+        on_delete=models.CASCADE,
+        related_name="daily_stats",
+    )
+    date = models.DateField(default=timezone.localdate)
+    total_visits = models.PositiveIntegerField(default=0)
+    unique_visitors = models.PositiveIntegerField(default=0)
+    qr_scans = models.PositiveIntegerField(default=0)
+    nfc_taps = models.PositiveIntegerField(default=0)
+    home_visits = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        verbose_name = "restaurant daily stats"
+        verbose_name_plural = "restaurant daily stats"
+        ordering = ["-date", "-unique_visitors", "restaurant__name"]
+        indexes = [
+            models.Index(fields=["date", "restaurant"], name="daily_stats_date_rest_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "date"],
+                name="unique_restaurant_daily_stats",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.restaurant.name} ({self.date})"
+
+
+class DailyVisitorFingerprint(models.Model):
+    """Ephemeral 24-48h anonymized daily hash for deduplicating unique menu visitors."""
+
+    restaurant = models.ForeignKey(
+        Restaurant,
+        on_delete=models.CASCADE,
+        related_name="visitor_fingerprints",
+    )
+    date = models.DateField(default=timezone.localdate)
+    visitor_hash = models.CharField(max_length=32)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["date"], name="visitor_fp_date_idx"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "date", "visitor_hash"],
+                name="unique_daily_visitor_fingerprint",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.restaurant_id}:{self.date}:{self.visitor_hash[:8]}"
