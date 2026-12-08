@@ -1,0 +1,69 @@
+name: Production Release
+
+on:
+  push:
+    branches:
+      - production
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: "!startsWith(github.event.head_commit.message, 'chore(release):') && !contains(github.event.head_commit.message, '[skip ci]')"
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout production branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Verify tests pass before release
+        env:
+          DJANGO_DEBUG: "True"
+          DATABASE_URL: ""
+        run: |
+          pip install -r requirements.txt
+          python manage.py test
+
+      - name: Compute and apply SemVer bump
+        id: bump
+        run: python scripts/bump_version.py
+
+      - name: Commit bumped VERSION and tag release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [ "${{ steps.bump.outputs.bumped }}" = "true" ]; then
+            git add VERSION
+            git commit -m "chore(release): ${{ steps.bump.outputs.tag }}"
+            git push origin HEAD:production
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/${{ steps.bump.outputs.tag }}" >/dev/null; then
+            git tag -a "${{ steps.bump.outputs.tag }}" -m "Release ${{ steps.bump.outputs.tag }}"
+            git push origin "${{ steps.bump.outputs.tag }}"
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "${{ steps.bump.outputs.tag }}" >/dev/null 2>&1; then
+            gh release create "${{ steps.bump.outputs.tag }}" \
+              --title "${{ steps.bump.outputs.tag }}" \
+              --generate-notes
+          fi
+
+      - name: Trigger Render production deploy hook (optional)
+        if: env.RENDER_DEPLOY_HOOK_URL != ''
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: curl -fsS -X POST "$RENDER_DEPLOY_HOOK_URL"

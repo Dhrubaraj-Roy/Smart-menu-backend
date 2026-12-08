@@ -4,17 +4,25 @@ Configured via environment variables for local development and Render production
 """
 
 import os
+import warnings
 from datetime import timedelta
 from pathlib import Path
 
+import cloudinary
 import dj_database_url
+from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
+
+from core.versioning import load_version, resolve_commit_sha
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Load .env in local development (no-op if file does not exist on Render)
 load_dotenv(BASE_DIR / ".env")
+
+APP_VERSION = load_version(BASE_DIR / "VERSION")
+APP_COMMIT = resolve_commit_sha()
 
 
 def env_bool(name: str, default: bool = False) -> bool:
@@ -31,6 +39,17 @@ def env_list(name: str, default: list[str] | None = None) -> list[str]:
     if not value:
         return list(default or [])
     return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def env_int(name: str, default: int) -> int:
+    """Parse an integer environment variable with a safe fallback."""
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    try:
+        return int(value.strip())
+    except ValueError as exc:
+        raise ImproperlyConfigured(f"{name} must be a valid integer.") from exc
 
 
 DEBUG = env_bool("DJANGO_DEBUG", default=False)
@@ -66,6 +85,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "core.versioning.AppVersionHeaderMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -117,6 +137,50 @@ elif DEBUG:
 else:
     raise ImproperlyConfigured("DATABASE_URL must be set when DEBUG is False.")
 
+# Cache
+# Uses Redis (REDIS_URL) in production for high-concurrency QR menu reads;
+# falls back to per-process LocMemCache when REDIS_URL is unset (local dev / offline tests).
+REDIS_URL = os.getenv("REDIS_URL", "").strip()
+CACHE_KEY_PREFIX = os.getenv("CACHE_KEY_PREFIX", "smart_menu").strip() or "smart_menu"
+PUBLIC_MENU_CACHE_TTL = max(1, env_int("PUBLIC_MENU_CACHE_TTL", default=300))
+PUBLIC_MENU_NOT_FOUND_TTL = max(1, env_int("PUBLIC_MENU_NOT_FOUND_TTL", default=60))
+
+if REDIS_URL:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": REDIS_URL,
+            "KEY_PREFIX": CACHE_KEY_PREFIX,
+            "TIMEOUT": PUBLIC_MENU_CACHE_TTL,
+            "OPTIONS": {
+                "socket_connect_timeout": 2,
+                "socket_timeout": 2,
+                "retry_on_timeout": True,
+                "health_check_interval": 30,
+            },
+        }
+    }
+else:
+    if not DEBUG:
+        if env_int("WEB_CONCURRENCY", default=1) > 1:
+            raise ImproperlyConfigured(
+                "REDIS_URL must be configured when running multiple workers (WEB_CONCURRENCY > 1) with DEBUG=False."
+            )
+        warnings.warn(
+            "REDIS_URL is unset with DEBUG=False; falling back to per-process LocMemCache "
+            "(only safe with a single Gunicorn worker).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "smart-menu-local",
+            "KEY_PREFIX": CACHE_KEY_PREFIX,
+            "TIMEOUT": PUBLIC_MENU_CACHE_TTL,
+        }
+    }
+
 # Password validation
 AUTH_USER_MODEL = "accounts.User"
 
@@ -145,6 +209,22 @@ STORAGES = {
     },
 }
 
+# Cloudinary media configuration (signed direct uploads for restaurant branding)
+CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME", "").strip()
+CLOUDINARY_API_KEY = os.getenv("CLOUDINARY_API_KEY", "").strip()
+CLOUDINARY_API_SECRET = os.getenv("CLOUDINARY_API_SECRET", "").strip()
+CLOUDINARY_FOLDER_PREFIX = (
+    os.getenv("CLOUDINARY_FOLDER_PREFIX", "smart-menu").strip("/") or "smart-menu"
+)
+
+if CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET:
+    cloudinary.config(
+        cloud_name=CLOUDINARY_CLOUD_NAME,
+        api_key=CLOUDINARY_API_KEY,
+        api_secret=CLOUDINARY_API_SECRET,
+        secure=True,
+    )
+
 # CORS & CSRF
 CORS_ALLOWED_ORIGINS = env_list(
     "CORS_ALLOWED_ORIGINS",
@@ -168,6 +248,9 @@ if render_hostname:
     render_origin = f"https://{render_hostname}"
     if render_origin not in CSRF_TRUSTED_ORIGINS:
         CSRF_TRUSTED_ORIGINS.append(render_origin)
+
+CORS_ALLOW_HEADERS = (*default_headers, "if-none-match")
+CORS_EXPOSE_HEADERS = ["ETag", "X-App-Version", "X-App-Commit"]
 
 # Django REST Framework
 REST_FRAMEWORK = {

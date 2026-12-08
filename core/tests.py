@@ -1,9 +1,124 @@
-from django.test import TestCase
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
+from core.versioning import load_version, parse_semver, resolve_commit_sha, validate_semver
+from scripts.bump_version import bump_semver, detect_bump_level
 
-class HealthCheckTests(TestCase):
-    def test_health_check_returns_ok(self):
+
+class VersioningHelpersTests(SimpleTestCase):
+    def test_validate_semver_accepts_valid_versions(self):
+        self.assertEqual(validate_semver("1.1.0"), "1.1.0")
+        self.assertEqual(validate_semver("  2.0.0-rc.1+build.42 \n"), "2.0.0-rc.1+build.42")
+
+    def test_validate_semver_rejects_invalid_versions(self):
+        for invalid in ("", "1", "1.1", "v1.1.0", "01.1.0", "1.1.0.1"):
+            with self.assertRaises(ImproperlyConfigured):
+                validate_semver(invalid)
+
+    def test_load_version_reads_file_and_supports_env_override(self):
+        with TemporaryDirectory() as tmpdir:
+            version_path = Path(tmpdir) / "VERSION"
+            version_path.write_text("1.1.0\n", encoding="utf-8")
+
+            with patch.dict("os.environ", {}, clear=False):
+                self.assertEqual(load_version(version_path), "1.1.0")
+
+            with patch.dict("os.environ", {"APP_VERSION": "2.0.0"}, clear=False):
+                self.assertEqual(load_version(version_path), "2.0.0")
+
+    def test_load_version_raises_when_file_missing(self):
+        with TemporaryDirectory() as tmpdir:
+            with self.assertRaises(ImproperlyConfigured):
+                load_version(Path(tmpdir) / "MISSING_VERSION")
+
+    def test_resolve_commit_sha_prefers_app_commit_then_render_then_github(self):
+        with patch.dict(
+            "os.environ",
+            {
+                "APP_COMMIT": "",
+                "RENDER_GIT_COMMIT": "abcdef1234567890",
+                "GITHUB_SHA": "9999999888888",
+            },
+            clear=False,
+        ):
+            self.assertEqual(resolve_commit_sha(), "abcdef1")
+
+        with patch.dict(
+            "os.environ",
+            {"APP_COMMIT": "1234567890", "RENDER_GIT_COMMIT": "abcdef1234567890"},
+            clear=False,
+        ):
+            self.assertEqual(resolve_commit_sha(), "1234567")
+
+
+class HealthAndVersionEndpointsTests(TestCase):
+    def test_health_check_returns_ok_with_version_metadata_and_headers(self):
         response = self.client.get(reverse("health-check"))
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"status": "ok", "database": "connected"})
+        self.assertEqual(
+            response.json(),
+            {
+                "status": "ok",
+                "database": "connected",
+                "version": settings.APP_VERSION,
+                "commit": settings.APP_COMMIT,
+            },
+        )
+        self.assertEqual(response["X-App-Version"], settings.APP_VERSION)
+
+    @override_settings(APP_VERSION="1.1.0", APP_COMMIT="abc1234", DEBUG=False)
+    def test_version_info_endpoint_returns_metadata_and_no_store_cache_header(self):
+        response = self.client.get(reverse("version-info"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "no-store")
+        self.assertEqual(response["X-App-Version"], "1.1.0")
+        self.assertEqual(response["X-App-Commit"], "abc1234")
+        self.assertEqual(
+            response.json(),
+            {
+                "version": "1.1.0",
+                "commit": "abc1234",
+                "environment": "production",
+            },
+        )
+
+
+class ReleaseBumpScriptTests(SimpleTestCase):
+    def test_detect_bump_level_from_conventional_commits(self):
+        self.assertEqual(detect_bump_level(["fix: handle missing slug"]), "patch")
+        self.assertEqual(detect_bump_level(["Sync", "fix: minor tweak"]), "patch")
+        self.assertEqual(detect_bump_level(["fix: bug", "feat(menu): add filter"]), "minor")
+        self.assertEqual(
+            detect_bump_level(["feat: new endpoint", "refactor!: drop legacy field"]),
+            "major",
+        )
+        self.assertEqual(
+            detect_bump_level(["feat: api\n\nBREAKING CHANGE: auth header changed"]),
+            "major",
+        )
+
+    def test_bump_semver_increments_and_resets_lower_segments(self):
+        self.assertEqual(parse_semver("1.2.3-rc.1"), (1, 2, 3))
+        self.assertEqual(bump_semver("1.1.0", "patch"), "1.1.1")
+        self.assertEqual(bump_semver("1.1.5", "minor"), "1.2.0")
+        self.assertEqual(bump_semver("1.2.5", "major"), "2.0.0")
+
+    def test_bump_version_cli_dry_run_executes_standalone(self):
+        script_path = Path(settings.BASE_DIR) / "scripts" / "bump_version.py"
+        result = subprocess.run(
+            [sys.executable, str(script_path), "--dry-run"],
+            cwd=settings.BASE_DIR,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("version=", result.stdout)
+        self.assertIn("tag=v", result.stdout)
