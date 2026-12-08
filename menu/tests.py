@@ -497,6 +497,40 @@ class PublicMenuAPITests(APITestCase):
             ["Starters", "Main Course"],
         )
 
+    def test_public_menu_etag_returns_304_when_unchanged_and_200_after_mutation(self):
+        first = self.client.get(self.url)
+        self.assertEqual(first.status_code, status.HTTP_200_OK)
+        etag = first.headers.get("ETag")
+        self.assertTrue(etag)
+        self.assertEqual(first.headers.get("Cache-Control"), "no-cache")
+
+        # Unchanged poll returns 304 Not Modified in a single DB query
+        with self.assertNumQueries(1):
+            not_modified = self.client.get(self.url, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(not_modified.status_code, status.HTTP_304_NOT_MODIFIED)
+        self.assertEqual(not_modified.headers.get("ETag"), etag)
+        self.assertEqual(not_modified.headers.get("Cache-Control"), "no-cache")
+
+        # Filter variations have distinct ETags
+        filtered = self.client.get(self.url, {"dietary_type": "VEG"}, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(filtered.status_code, status.HTTP_200_OK)
+        self.assertNotEqual(filtered.headers.get("ETag"), etag)
+
+        # Invalid query parameters still fail fast with 400 even with If-None-Match
+        invalid = self.client.get(self.url, {"dietary_type": "INVALID"}, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(invalid.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Staff availability toggle changes ETag so stale client gets fresh 200 payload
+        self.client.force_authenticate(user=self.staff)
+        toggle_url = reverse("staff-item-availability", args=[self.veg_starter.id])
+        self.client.patch(toggle_url, {"is_available_today": False}, format="json")
+        self.client.force_authenticate(user=None)
+
+        refreshed = self.client.get(self.url, HTTP_IF_NONE_MATCH=etag)
+        self.assertEqual(refreshed.status_code, status.HTTP_200_OK)
+        self.assertNotEqual(refreshed.headers.get("ETag"), etag)
+        self.assertEqual([c["name"] for c in refreshed.data["available_today"]], ["Main Course"])
+
 
 class StaffRestaurantProfileAPITests(APITestCase):
     def setUp(self):

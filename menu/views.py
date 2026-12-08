@@ -3,9 +3,10 @@ import hashlib
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F, Prefetch, Q
+from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.http import parse_etags
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -85,9 +86,10 @@ def _extract_item_filter_values(params):
     return dietary_type, special, search
 
 
-def _apply_common_item_filters(queryset, params):
-    """Apply shared optional dietary, special, and search filters to MenuItem querysets."""
-    dietary_type, special, search = _extract_item_filter_values(params)
+def _apply_extracted_item_filters(
+    queryset, dietary_type: str, special: bool | None, search: str
+):
+    """Apply already-validated dietary, special, and search filters to a MenuItem queryset."""
     if dietary_type:
         queryset = queryset.filter(dietary_type=dietary_type)
     if special is not None:
@@ -97,6 +99,46 @@ def _apply_common_item_filters(queryset, params):
             Q(name__icontains=search) | Q(description__icontains=search)
         )
     return queryset
+
+
+def _apply_common_item_filters(queryset, params):
+    """Apply shared optional dietary, special, and search filters to MenuItem querysets."""
+    dietary_type, special, search = _extract_item_filter_values(params)
+    return _apply_extracted_item_filters(queryset, dietary_type, special, search)
+
+
+def _build_public_menu_etag(
+    restaurant: Restaurant,
+    dietary_type: str,
+    special: bool | None,
+    search: str,
+) -> str:
+    """Build a strong ETag reflecting restaurant, category, item, and filter state."""
+    cat_max = getattr(restaurant, "category_max_updated", None)
+    cat_count = getattr(restaurant, "category_count", 0) or 0
+    item_max = getattr(restaurant, "item_max_updated", None)
+    item_count = getattr(restaurant, "item_count", 0) or 0
+    avail_count = getattr(restaurant, "available_item_count", 0) or 0
+
+    raw = "|".join(
+        [
+            str(restaurant.pk),
+            restaurant.updated_at.isoformat() if restaurant.updated_at else "",
+            str(int(restaurant.is_open)),
+            restaurant.effective_tier,
+            str(int(restaurant.should_show_branding)),
+            str(cat_count),
+            cat_max.isoformat() if cat_max else "",
+            str(item_count),
+            item_max.isoformat() if item_max else "",
+            str(avail_count),
+            dietary_type,
+            "" if special is None else str(int(special)),
+            search,
+        ]
+    )
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    return f'"{digest}"'
 
 
 def _item_matches_filters(item: MenuItem, dietary_type: str, special: bool | None, search: str) -> bool:
@@ -428,8 +470,61 @@ class PublicMenuDetailView(APIView):
             "items": items,
         }
 
+    @staticmethod
+    def _get_restaurant_with_etag_meta(slug: str) -> Restaurant:
+        category_agg = (
+            Category.objects.filter(restaurant_id=OuterRef("pk"))
+            .order_by()
+            .values("restaurant_id")
+        )
+        item_agg = (
+            MenuItem.objects.filter(restaurant_id=OuterRef("pk"))
+            .order_by()
+            .values("restaurant_id")
+        )
+        active_available_agg = (
+            MenuItem.objects.filter(
+                restaurant_id=OuterRef("pk"),
+                is_active=True,
+                is_available_today=True,
+            )
+            .order_by()
+            .values("restaurant_id")
+        )
+        return get_object_or_404(
+            Restaurant.objects.annotate(
+                category_count=Subquery(category_agg.annotate(c=Count("id")).values("c")[:1]),
+                category_max_updated=Subquery(
+                    category_agg.annotate(m=Max("updated_at")).values("m")[:1]
+                ),
+                item_count=Subquery(item_agg.annotate(c=Count("id")).values("c")[:1]),
+                item_max_updated=Subquery(item_agg.annotate(m=Max("updated_at")).values("m")[:1]),
+                available_item_count=Subquery(
+                    active_available_agg.annotate(c=Count("id")).values("c")[:1]
+                ),
+            ),
+            slug=slug,
+            is_active=True,
+        )
+
     def get(self, request, slug: str):
-        restaurant = get_object_or_404(Restaurant, slug=slug, is_active=True)
+        dietary_type, special, search = _extract_item_filter_values(request.query_params)
+        restaurant = self._get_restaurant_with_etag_meta(slug)
+        etag = _build_public_menu_etag(restaurant, dietary_type, special, search)
+        response_headers = {
+            "ETag": etag,
+            "Cache-Control": "no-cache",
+        }
+
+        if_none_match = request.META.get("HTTP_IF_NONE_MATCH", "")
+        if if_none_match:
+            client_etags = parse_etags(if_none_match)
+            if "*" in client_etags or etag in client_etags or f"W/{etag}" in client_etags:
+                return Response(
+                    status=status.HTTP_304_NOT_MODIFIED,
+                    headers=response_headers,
+                )
+
         max_categories = restaurant.max_categories
         max_dishes = restaurant.max_dishes
         has_plan_caps = max_categories is not None or max_dishes is not None
@@ -439,11 +534,10 @@ class PublicMenuDetailView(APIView):
             is_active=True,
         ).order_by("display_order", "name")
 
-        if has_plan_caps:
-            dietary_type, special, search = _extract_item_filter_values(request.query_params)
-        else:
-            active_items = _apply_common_item_filters(active_items, request.query_params)
-            dietary_type, special, search = "", None, ""
+        if not has_plan_caps:
+            active_items = _apply_extracted_item_filters(
+                active_items, dietary_type, special, search
+            )
 
         categories = (
             Category.objects.filter(restaurant=restaurant)
@@ -478,6 +572,7 @@ class PublicMenuDetailView(APIView):
         return Response(
             PublicRestaurantMenuSerializer(restaurant).data,
             status=status.HTTP_200_OK,
+            headers=response_headers,
         )
 
 
