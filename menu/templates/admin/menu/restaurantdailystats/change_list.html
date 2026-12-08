@@ -10,7 +10,7 @@
         <div style="margin-top: 6px; font-size: 12px; color: var(--body-quiet-color, #555); line-height: 1.5;">
           <strong>{{ metrics_today.combined_active_restaurants }}</strong> of {{ total_active_restaurants }} restaurants active today
           ({{ metrics_today.active_restaurants }} with scans · {{ metrics_today.staff_active_restaurants }} staff active)<br>
-          {{ metrics_today.total_visits }} visits ({{ metrics_today.qr_scans }} QR · {{ metrics_today.home_visits }} home)
+          {{ metrics_today.total_visits }} visits ({{ metrics_today.qr_scans }} QR · {{ metrics_today.nfc_taps }} NFC · {{ metrics_today.home_visits }} home)
         </div>
       </div>
 
@@ -19,7 +19,7 @@
         <div style="margin-top: 6px; font-size: 22px; font-weight: 700; color: var(--body-fg, #222);">{{ metrics_7d.unique_visitors }} unique visitors</div>
         <div style="margin-top: 6px; font-size: 12px; color: var(--body-quiet-color, #555); line-height: 1.5;">
           <strong>{{ metrics_7d.active_restaurants }}</strong> restaurants with scans<br>
-          {{ metrics_7d.total_visits }} visits ({{ metrics_7d.qr_scans }} QR · {{ metrics_7d.home_visits }} home)
+          {{ metrics_7d.total_visits }} visits ({{ metrics_7d.qr_scans }} QR · {{ metrics_7d.nfc_taps }} NFC · {{ metrics_7d.home_visits }} home)
         </div>
       </div>
 
@@ -28,7 +28,7 @@
         <div style="margin-top: 6px; font-size: 22px; font-weight: 700; color: var(--body-fg, #222);">{{ metrics_30d.unique_visitors }} unique visitors</div>
         <div style="margin-top: 6px; font-size: 12px; color: var(--body-quiet-color, #555); line-height: 1.5;">
           <strong>{{ metrics_30d.active_restaurants }}</strong> of {{ total_active_restaurants }} active restaurants<br>
-          {{ metrics_30d.total_visits }} visits ({{ metrics_30d.qr_scans }} QR · {{ metrics_30d.home_visits }} home)
+          {{ metrics_30d.total_visits }} visits ({{ metrics_30d.qr_scans }} QR · {{ metrics_30d.nfc_taps }} NFC · {{ metrics_30d.home_visits }} home)
         </div>
       </div>
     </div>

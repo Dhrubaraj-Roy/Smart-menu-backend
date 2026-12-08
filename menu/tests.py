@@ -514,6 +514,7 @@ class StaffRestaurantProfileAPITests(APITestCase):
             name="Gupchup Cafe & Restaurant",
             description="Original description",
             currency="INR",
+            subscription_tier=Restaurant.SubscriptionTier.MONTHLY,
         )
         self.restaurant.staff.add(self.staff)
 
@@ -797,7 +798,17 @@ class MenuAnalyticsTests(APITestCase):
         )
         self.assertEqual(res2.status_code, status.HTTP_204_NO_CONTENT)
 
-        # 3. Second customer on same restaurant Wi-Fi IP with distinct client_token checking from home
+        # 3. NFC tap from customer 3 increments total & nfc_taps
+        nfc_res = self.client.post(
+            self.visit_url,
+            {"source": "nfc", "client_token": "tab-nfc-1"},
+            format="json",
+            HTTP_USER_AGENT=self.browser_ua,
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(nfc_res.status_code, status.HTTP_204_NO_CONTENT)
+
+        # 4. Second customer on same restaurant Wi-Fi IP with distinct client_token checking from home
         res3 = self.client.post(
             self.visit_url,
             {"source": "direct", "client_token": "tab-2"},
@@ -807,7 +818,7 @@ class MenuAnalyticsTests(APITestCase):
         )
         self.assertEqual(res3.status_code, status.HTTP_204_NO_CONTENT)
 
-        # 4. Bots and empty User-Agents are ignored cleanly without inflating counts
+        # 5. Bots and empty User-Agents are ignored cleanly without inflating counts
         for bot_ua in ("", "WhatsApp/2.24.1 N", "Mozilla/5.0 (compatible; Googlebot/2.1)"):
             bot_res = self.client.post(
                 self.visit_url,
@@ -821,9 +832,10 @@ class MenuAnalyticsTests(APITestCase):
             restaurant=self.restaurant,
             date=timezone.localdate(),
         )
-        self.assertEqual(stats.total_visits, 3)
-        self.assertEqual(stats.unique_visitors, 2)
+        self.assertEqual(stats.total_visits, 4)
+        self.assertEqual(stats.unique_visitors, 3)
         self.assertEqual(stats.qr_scans, 2)
+        self.assertEqual(stats.nfc_taps, 1)
         self.assertEqual(stats.home_visits, 1)
 
         # Inactive restaurant returns 404
@@ -869,9 +881,10 @@ class MenuAnalyticsTests(APITestCase):
         RestaurantDailyStats.objects.create(
             restaurant=self.restaurant,
             date=today,
-            total_visits=12,
-            unique_visitors=9,
+            total_visits=17,
+            unique_visitors=13,
             qr_scans=8,
+            nfc_taps=5,
             home_visits=4,
         )
 
@@ -879,8 +892,9 @@ class MenuAnalyticsTests(APITestCase):
         self.client.force_login(self.superuser)
         stats_admin_res = self.client.get(reverse("admin:menu_restaurantdailystats_changelist"))
         self.assertEqual(stats_admin_res.status_code, status.HTTP_200_OK)
-        self.assertContains(stats_admin_res, "9 unique visitors")
+        self.assertContains(stats_admin_res, "13 unique visitors")
         self.assertContains(stats_admin_res, "8 QR")
+        self.assertContains(stats_admin_res, "5 NFC")
         self.assertContains(stats_admin_res, "4 home")
         self.assertFalse(DailyVisitorFingerprint.objects.filter(visitor_hash="oldhash123").exists())
         self.assertTrue(DailyVisitorFingerprint.objects.filter(visitor_hash="todayhash123").exists())
@@ -899,3 +913,341 @@ class MenuAnalyticsTests(APITestCase):
         self.assertFalse(
             DailyVisitorFingerprint.objects.filter(visitor_hash="stalehash456").exists()
         )
+
+
+class SubscriptionPlanAndTrialTests(APITestCase):
+    def setUp(self):
+        self.staff = User.objects.create_user(
+            username="plan_owner",
+            email="plan@example.com",
+            password="StrongPassword!1",
+        )
+        self.restaurant = Restaurant.objects.create(name="Trial Bistro")
+        self.restaurant.staff.add(self.staff)
+        self.detail_url = reverse("staff-restaurant-detail", args=[self.restaurant.id])
+        self.public_url = reverse("public-menu-detail", args=[self.restaurant.slug])
+        self.signature_url = reverse(
+            "staff-restaurant-branding-upload-signature", args=[self.restaurant.id]
+        )
+        self.commit_branding_url = reverse(
+            "staff-restaurant-update-branding", args=[self.restaurant.id]
+        )
+
+    def test_free_plan_enforces_3_category_and_15_dish_limits_and_blocks_branding(self):
+        self.client.force_authenticate(user=self.staff)
+
+        detail_res = self.client.get(self.detail_url)
+        self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_res.data["subscription_tier"], "free")
+        self.assertFalse(detail_res.data["is_paid"])
+        self.assertFalse(detail_res.data["has_active_subscription"])
+        self.assertFalse(detail_res.data["can_customize_branding"])
+        self.assertTrue(detail_res.data["show_branding"])
+        self.assertEqual(detail_res.data["max_categories"], 3)
+        self.assertEqual(detail_res.data["max_dishes"], 15)
+
+        public_res = self.client.get(self.public_url)
+        self.assertTrue(public_res.data["show_branding"])
+        self.assertFalse(public_res.data["is_paid"])
+
+        # Free plan allows 3 categories, rejects 4th
+        categories = []
+        for idx in range(3):
+            res = self.client.post(
+                reverse("staff-category-list"),
+                {"restaurant": self.restaurant.id, "name": f"Section {idx + 1}"},
+                format="json",
+            )
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+            categories.append(res.data["id"])
+
+        fourth_cat = self.client.post(
+            reverse("staff-category-list"),
+            {"restaurant": self.restaurant.id, "name": "Section 4"},
+            format="json",
+        )
+        self.assertEqual(fourth_cat.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Free plan allows 15 dishes, rejects 16th
+        for idx in range(15):
+            res = self.client.post(
+                reverse("staff-item-list"),
+                {
+                    "category": categories[0],
+                    "name": f"Dish {idx + 1}",
+                    "price": "100.00",
+                },
+                format="json",
+            )
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+
+        sixteenth_dish = self.client.post(
+            reverse("staff-item-list"),
+            {"category": categories[0], "name": "Dish 16", "price": "100.00"},
+            format="json",
+        )
+        self.assertEqual(sixteenth_dish.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Free plan blocks branding uploads
+        sig_res = self.client.post(self.signature_url, {"slot": "logo"}, format="json")
+        self.assertEqual(sig_res.status_code, status.HTTP_403_FORBIDDEN)
+        commit_res = self.client.patch(
+            self.commit_branding_url,
+            {"slot": "logo", "public_id": f"smart-menu/restaurants/{self.restaurant.id}/logo_x"},
+            format="json",
+        )
+        self.assertEqual(commit_res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_30_day_pro_trial_unlocks_limits_and_branding_while_keeping_attribution_tag(self):
+        self.restaurant.activate_pro_trial()
+        self.restaurant.save()
+
+        self.client.force_authenticate(user=self.staff)
+        detail_res = self.client.get(self.detail_url)
+        self.assertEqual(detail_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(detail_res.data["subscription_tier"], "trial")
+        self.assertTrue(detail_res.data["is_on_trial"])
+        self.assertTrue(detail_res.data["has_active_subscription"])
+        self.assertFalse(detail_res.data["is_paid"])
+        self.assertTrue(detail_res.data["can_customize_branding"])
+        self.assertTrue(detail_res.data["show_branding"])
+        self.assertIsNone(detail_res.data["max_categories"])
+        self.assertIsNone(detail_res.data["max_dishes"])
+
+        public_res = self.client.get(self.public_url)
+        self.assertEqual(public_res.data["subscription_tier"], "trial")
+        self.assertFalse(public_res.data["is_paid"])
+        self.assertTrue(public_res.data["show_branding"])
+
+        # Trial unlocks creating 4+ categories and 16+ dishes
+        cat_ids = []
+        for idx in range(4):
+            res = self.client.post(
+                reverse("staff-category-list"),
+                {"restaurant": self.restaurant.id, "name": f"Pro Cat {idx + 1}"},
+                format="json",
+            )
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+            cat_ids.append(res.data["id"])
+
+        for idx in range(16):
+            res = self.client.post(
+                reverse("staff-item-list"),
+                {"category": cat_ids[0], "name": f"Pro Dish {idx + 1}", "price": "150.00"},
+                format="json",
+            )
+            self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+
+        # Once trial expires, effective tier reverts to free and blocks 17th dish / branding upload
+        self.restaurant.trial_ends_at = timezone.now() - timedelta(minutes=1)
+        self.restaurant.save(update_fields=["trial_ends_at", "updated_at"])
+
+        expired_detail = self.client.get(self.detail_url)
+        self.assertEqual(expired_detail.data["subscription_tier"], "free")
+        self.assertFalse(expired_detail.data["has_active_subscription"])
+        self.assertFalse(expired_detail.data["can_customize_branding"])
+        self.assertTrue(expired_detail.data["show_branding"])
+        self.assertEqual(expired_detail.data["max_categories"], 3)
+        self.assertEqual(expired_detail.data["max_dishes"], 15)
+
+        blocked_dish = self.client.post(
+            reverse("staff-item-list"),
+            {"category": cat_ids[0], "name": "Expired Trial Dish", "price": "150.00"},
+            format="json",
+        )
+        self.assertEqual(blocked_dish.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            self.client.post(self.signature_url, {"slot": "logo"}, format="json").status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_paid_pro_removes_attribution_tag_unless_overridden(self):
+        self.restaurant.subscription_tier = Restaurant.SubscriptionTier.YEARLY
+        self.restaurant.subscription_expires_at = timezone.now() + timedelta(days=365)
+        self.restaurant.save()
+
+        self.client.force_authenticate(user=self.staff)
+        detail_res = self.client.get(self.detail_url)
+        self.assertEqual(detail_res.data["subscription_tier"], "yearly")
+        self.assertTrue(detail_res.data["is_paid"])
+        self.assertTrue(detail_res.data["has_active_subscription"])
+        self.assertFalse(detail_res.data["show_branding"])
+
+        public_res = self.client.get(self.public_url)
+        self.assertFalse(public_res.data["show_branding"])
+        self.assertTrue(public_res.data["is_paid"])
+
+        # Manual override can force attribution back on
+        self.restaurant.branding_override = True
+        self.restaurant.save(update_fields=["branding_override", "updated_at"])
+        self.assertTrue(self.client.get(self.public_url).data["show_branding"])
+
+    def test_downgrading_to_free_caps_public_menu_to_3_categories_15_dishes_and_hides_custom_branding(self):
+        # Start on Pro with 4 active categories, 20 active dishes, and custom branding
+        self.restaurant.subscription_tier = Restaurant.SubscriptionTier.MONTHLY
+        self.restaurant.logo_url = "https://res.cloudinary.com/demo/image/upload/logo.png"
+        self.restaurant.banner_desktop_url = "https://res.cloudinary.com/demo/image/upload/banner.jpg"
+        self.restaurant.banner_alt = "Warm dining room"
+        self.restaurant.save()
+
+        categories = [
+            Category.objects.create(
+                restaurant=self.restaurant,
+                name=f"Category {idx + 1}",
+                display_order=idx + 1,
+            )
+            for idx in range(4)
+        ]
+        for cat_idx, category in enumerate(categories):
+            for dish_idx in range(5):
+                MenuItem.objects.create(
+                    restaurant=self.restaurant,
+                    category=category,
+                    name=f"Cat{cat_idx + 1} Dish {dish_idx + 1}",
+                    price=Decimal("120.00"),
+                    display_order=dish_idx + 1,
+                    is_available_today=True,
+                )
+
+        # On Pro, all 4 categories, 20 dishes, and custom logo/banner appear
+        pro_public = self.client.get(self.public_url)
+        self.assertEqual(len(pro_public.data["all_dishes"]), 4)
+        self.assertEqual(sum(len(c["items"]) for c in pro_public.data["all_dishes"]), 20)
+        self.assertEqual(pro_public.data["logo_url"], self.restaurant.logo_url)
+
+        # Downgrade restaurant to Free Plan
+        self.restaurant.subscription_tier = Restaurant.SubscriptionTier.FREE
+        self.restaurant.save(update_fields=["subscription_tier", "updated_at"])
+
+        free_public = self.client.get(self.public_url)
+        self.assertEqual(free_public.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [c["name"] for c in free_public.data["all_dishes"]],
+            ["Category 1", "Category 2", "Category 3"],
+        )
+        self.assertEqual(
+            [c["name"] for c in free_public.data["available_today"]],
+            ["Category 1", "Category 2", "Category 3"],
+        )
+        self.assertEqual(sum(len(c["items"]) for c in free_public.data["all_dishes"]), 15)
+        self.assertEqual(free_public.data["logo_url"], "")
+        self.assertEqual(free_public.data["banner_desktop_url"], "")
+        self.assertEqual(free_public.data["banner_alt"], "")
+
+        # Searching specifically for a 4th-category dish must not expose it on Free Plan
+        hidden_search = self.client.get(self.public_url, {"search": "Cat4 Dish 1"})
+        self.assertEqual(hidden_search.data["all_dishes"], [])
+
+        # If category 1-3 have 6 items each (18 total), Free Plan also caps at 15 dishes total
+        MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=categories[0],
+            name="Extra Cat1 Dish",
+            price=Decimal("130.00"),
+            display_order=99,
+            is_available_today=True,
+        )
+        capped_public = self.client.get(self.public_url)
+        self.assertEqual(len(capped_public.data["all_dishes"]), 3)
+        self.assertEqual(sum(len(c["items"]) for c in capped_public.data["all_dishes"]), 15)
+
+        # Staff cannot mark a hidden 4th-category dish available once downgraded
+        self.client.force_authenticate(user=self.staff)
+        staff_detail = self.client.get(self.detail_url)
+        self.assertTrue(staff_detail.data["plan_ended"])
+        self.assertEqual(staff_detail.data["plan_status"], "subscription_ended")
+
+        hidden_cat4_item = MenuItem.objects.filter(category=categories[3]).first()
+        hidden_toggle_res = self.client.patch(
+            reverse("staff-item-availability", args=[hidden_cat4_item.id]),
+            {"is_available_today": True},
+            format="json",
+        )
+        self.assertEqual(hidden_toggle_res.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn("ended", hidden_toggle_res.data["detail"].lower())
+
+        # Turning a hidden item OFF (unavailable) still succeeds cleanly
+        hide_res = self.client.patch(
+            reverse("staff-item-availability", args=[hidden_cat4_item.id]),
+            {"is_available_today": False},
+            format="json",
+        )
+        self.assertEqual(hide_res.status_code, status.HTTP_200_OK)
+
+        # Bulk mark-available including a hidden item returns 403 with plan-ended message
+        bulk_blocked = self.client.post(
+            reverse("staff-item-bulk-availability"),
+            {"item_ids": [hidden_cat4_item.id], "is_available_today": True},
+            format="json",
+        )
+        self.assertEqual(bulk_blocked.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn("subscribe to a pro plan", bulk_blocked.data["detail"].lower())
+
+    def test_free_plan_allows_5_plus_5_plus_5_available_dishes_even_with_unavailable_dishes_stored(self):
+        # Downgraded restaurant has 4 categories with 10 saved dishes each (40 total)
+        categories = [
+            Category.objects.create(
+                restaurant=self.restaurant,
+                name=name,
+                display_order=idx + 1,
+            )
+            for idx, name in enumerate(("Tea", "Mocktails", "Momo", "Noodles"))
+        ]
+        items_by_cat = {}
+        for cat in categories:
+            items_by_cat[cat.name] = [
+                MenuItem.objects.create(
+                    restaurant=self.restaurant,
+                    category=cat,
+                    name=f"{cat.name} {idx + 1}",
+                    price=Decimal("100.00"),
+                    display_order=idx + 1,
+                    is_available_today=(cat.name in ("Tea", "Mocktails") and idx < 5),
+                )
+                for idx in range(10)
+            ]
+
+        # Currently 5 Available in Tea + 5 in Mocktails = 10 Available across 2 categories
+        # Turning 5 Momo dishes Available (5 + 5 + 5 = 15 across 3 categories) MUST succeed
+        self.client.force_authenticate(user=self.staff)
+        momo_five_ids = [item.id for item in items_by_cat["Momo"][:5]]
+        momo_bulk = self.client.post(
+            reverse("staff-item-bulk-availability"),
+            {"item_ids": momo_five_ids, "is_available_today": True},
+            format="json",
+        )
+        self.assertEqual(momo_bulk.status_code, status.HTTP_200_OK)
+        self.assertEqual(momo_bulk.data["updated_count"], 5)
+
+        # Public menu shows Tea (5), Mocktails (5), and Momo (5) = 15 Available dishes
+        public_res = self.client.get(self.public_url)
+        self.assertEqual(public_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            [c["name"] for c in public_res.data["available_today"]],
+            ["Tea", "Mocktails", "Momo"],
+        )
+        self.assertEqual(
+            [len(c["items"]) for c in public_res.data["available_today"]],
+            [5, 5, 5],
+        )
+
+        # Enabling a 6th Momo dish (16 > 15) returns 403
+        sixth_momo = self.client.patch(
+            reverse("staff-item-availability", args=[items_by_cat["Momo"][5].id]),
+            {"is_available_today": True},
+            format="json",
+        )
+        self.assertEqual(sixth_momo.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Even if only 14 dishes are available (turn 1 Momo off), enabling a 4th category fails
+        self.client.patch(
+            reverse("staff-item-availability", args=[items_by_cat["Momo"][4].id]),
+            {"is_available_today": False},
+            format="json",
+        )
+        fourth_cat = self.client.patch(
+            reverse("staff-item-availability", args=[items_by_cat["Noodles"][0].id]),
+            {"is_available_today": True},
+            format="json",
+        )
+        self.assertEqual(fourth_cat.status_code, status.HTTP_403_FORBIDDEN)

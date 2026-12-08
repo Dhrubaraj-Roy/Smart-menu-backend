@@ -18,6 +18,7 @@ def _summarize_stats_window(start_date, end_date) -> dict:
         unique_visitors=Coalesce(Sum("unique_visitors"), 0),
         total_visits=Coalesce(Sum("total_visits"), 0),
         qr_scans=Coalesce(Sum("qr_scans"), 0),
+        nfc_taps=Coalesce(Sum("nfc_taps"), 0),
         home_visits=Coalesce(Sum("home_visits"), 0),
     )
 
@@ -27,6 +28,9 @@ class RestaurantAdmin(admin.ModelAdmin):
     list_display = (
         "name",
         "slug",
+        "subscription_tier",
+        "trial_ends_at",
+        "subscription_expires_at",
         "currency",
         "is_open",
         "is_active",
@@ -34,12 +38,13 @@ class RestaurantAdmin(admin.ModelAdmin):
         "visitors_30d",
         "last_staff_active_at",
     )
-    list_filter = ("is_open", "is_active", "currency")
+    list_filter = ("subscription_tier", "is_open", "is_active", "currency")
     list_editable = ("is_open",)
     readonly_fields = ("last_staff_active_at",)
     search_fields = ("name", "slug", "staff__username", "staff__email")
     filter_horizontal = ("staff",)
     prepopulated_fields = {"slug": ("name",)}
+    actions = ("start_30_day_pro_trial",)
     fieldsets = (
         (
             None,
@@ -53,6 +58,18 @@ class RestaurantAdmin(admin.ModelAdmin):
                     "is_active",
                     "last_staff_active_at",
                     "staff",
+                ),
+            },
+        ),
+        (
+            "Subscription & Plan",
+            {
+                "fields": (
+                    "subscription_tier",
+                    "trial_started_at",
+                    "trial_ends_at",
+                    "subscription_expires_at",
+                    "branding_override",
                 ),
             },
         ),
@@ -71,6 +88,14 @@ class RestaurantAdmin(admin.ModelAdmin):
             },
         ),
     )
+
+    @admin.action(description="Start 30-day Free Pro Trial")
+    def start_30_day_pro_trial(self, request, queryset):
+        for restaurant in queryset:
+            restaurant.activate_pro_trial()
+            restaurant.save(
+                update_fields=["subscription_tier", "trial_started_at", "trial_ends_at", "updated_at"]
+            )
 
     def get_queryset(self, request):
         today = timezone.localdate()
@@ -110,6 +135,7 @@ class RestaurantDailyStatsAdmin(admin.ModelAdmin):
         "unique_visitors",
         "total_visits",
         "qr_scans",
+        "nfc_taps",
         "home_visits",
     )
     list_filter = ("date", "restaurant")
@@ -123,6 +149,7 @@ class RestaurantDailyStatsAdmin(admin.ModelAdmin):
         "unique_visitors",
         "total_visits",
         "qr_scans",
+        "nfc_taps",
         "home_visits",
         "created_at",
         "updated_at",
@@ -137,7 +164,7 @@ class RestaurantDailyStatsAdmin(admin.ModelAdmin):
 
     def changelist_view(self, request, extra_context=None):
         today = timezone.localdate()
-        start_of_today = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+        start_of_today = timezone.localtime().replace(hour=0, minute=0, second=0, microsecond=0)
 
         # Keep ephemeral deduplication table lean without adding overhead to public visit requests.
         DailyVisitorFingerprint.objects.filter(date__lt=today - timedelta(days=2)).delete()

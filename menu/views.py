@@ -19,6 +19,7 @@ from .models import (
     MenuItem,
     Restaurant,
     RestaurantDailyStats,
+    select_visible_menu_groups,
 )
 from .permissions import IsRestaurantStaff
 from .serializers import (
@@ -67,26 +68,48 @@ def _parse_int_param(params, key: str) -> int | None:
         raise ValidationError({key: f"'{key}' must be a valid integer."}) from exc
 
 
+def _extract_item_filter_values(params):
+    """Validate and extract optional dietary, special, and search filters."""
+    dietary_type = params.get("dietary_type") or ""
+    if dietary_type and dietary_type not in MenuItem.DietaryType.values:
+        raise ValidationError(
+            {
+                "dietary_type": (
+                    f"Invalid choice '{dietary_type}'. "
+                    f"Expected one of: {', '.join(MenuItem.DietaryType.values)}."
+                )
+            }
+        )
+    special = _parse_bool_param(params.get("is_special"))
+    search = params.get("search") or ""
+    return dietary_type, special, search
+
+
 def _apply_common_item_filters(queryset, params):
     """Apply shared optional dietary, special, and search filters to MenuItem querysets."""
-    if dietary_type := params.get("dietary_type"):
-        if dietary_type not in MenuItem.DietaryType.values:
-            raise ValidationError(
-                {
-                    "dietary_type": (
-                        f"Invalid choice '{dietary_type}'. "
-                        f"Expected one of: {', '.join(MenuItem.DietaryType.values)}."
-                    )
-                }
-            )
+    dietary_type, special, search = _extract_item_filter_values(params)
+    if dietary_type:
         queryset = queryset.filter(dietary_type=dietary_type)
-    if (special := _parse_bool_param(params.get("is_special"))) is not None:
+    if special is not None:
         queryset = queryset.filter(is_special=special)
-    if search := params.get("search"):
+    if search:
         queryset = queryset.filter(
             Q(name__icontains=search) | Q(description__icontains=search)
         )
     return queryset
+
+
+def _item_matches_filters(item: MenuItem, dietary_type: str, special: bool | None, search: str) -> bool:
+    """Apply public menu item filters in memory after enforcing plan visibility caps."""
+    if dietary_type and item.dietary_type != dietary_type:
+        return False
+    if special is not None and item.is_special != special:
+        return False
+    if search:
+        needle = search.lower()
+        if needle not in item.name.lower() and needle not in (item.description or "").lower():
+            return False
+    return True
 
 
 _BOT_UA_MARKERS = (
@@ -118,6 +141,16 @@ def _extract_client_ip(request) -> str:
     if forwarded_for:
         return forwarded_for.split(",")[0].strip()
     return request.META.get("REMOTE_ADDR", "").strip()
+
+
+def _require_pro_branding(restaurant: Restaurant):
+    """Return a 403 response when a Free-plan restaurant tries to upload custom branding."""
+    if not restaurant.has_pro_access:
+        return Response(
+            {"detail": restaurant.build_limit_message("branding")},
+            status=status.HTTP_403_FORBIDDEN,
+        )
+    return None
 
 
 class _StaffActivityMixin:
@@ -173,6 +206,8 @@ class StaffRestaurantViewSet(
     def branding_upload_signature(self, request, pk=None):
         """Return a short-lived signed Cloudinary upload payload for one branding slot."""
         restaurant = self.get_object()
+        if denied := _require_pro_branding(restaurant):
+            return denied
         serializer = BrandingUploadSignatureSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -190,6 +225,8 @@ class StaffRestaurantViewSet(
     def update_branding(self, request, pk=None):
         """Verify and save an uploaded Cloudinary asset onto a restaurant branding slot."""
         restaurant = self.get_object()
+        if denied := _require_pro_branding(restaurant):
+            return denied
         serializer = BrandingAssetCommitSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -318,6 +355,12 @@ class StaffMenuItemViewSet(_StaffActivityMixin, viewsets.ModelViewSet):
         new_value = serializer.validated_data.get(
             "is_available_today", not item.is_available_today
         )
+        if new_value and item.restaurant.would_exceed_free_availability_caps([item.id]):
+            return Response(
+                {"detail": item.restaurant.build_limit_message("availability")},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         item.is_available_today = new_value
         item.save(update_fields=["is_available_today", "updated_at"])
 
@@ -334,14 +377,29 @@ class StaffMenuItemViewSet(_StaffActivityMixin, viewsets.ModelViewSet):
 
         item_ids = serializer.validated_data["item_ids"]
         is_available_today = serializer.validated_data["is_available_today"]
-        assigned_item_ids = list(
+        assigned_items = list(
             MenuItem.objects.filter(
                 restaurant__staff=request.user,
                 id__in=item_ids,
             )
-            .values_list("id", flat=True)
+            .select_related("restaurant")
             .distinct()
         )
+        if is_available_today:
+            items_by_restaurant: dict[int, tuple[Restaurant, list[int]]] = {}
+            for item in assigned_items:
+                rest_id = item.restaurant_id
+                if rest_id not in items_by_restaurant:
+                    items_by_restaurant[rest_id] = (item.restaurant, [])
+                items_by_restaurant[rest_id][1].append(item.id)
+            for restaurant_obj, rest_item_ids in items_by_restaurant.values():
+                if restaurant_obj.would_exceed_free_availability_caps(rest_item_ids):
+                    return Response(
+                        {"detail": restaurant_obj.build_limit_message("availability")},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
+
+        assigned_item_ids = [item.id for item in assigned_items]
         updated_count = MenuItem.objects.filter(id__in=assigned_item_ids).update(
             is_available_today=is_available_today,
             updated_at=timezone.now(),
@@ -372,12 +430,20 @@ class PublicMenuDetailView(APIView):
 
     def get(self, request, slug: str):
         restaurant = get_object_or_404(Restaurant, slug=slug, is_active=True)
+        max_categories = restaurant.max_categories
+        max_dishes = restaurant.max_dishes
+        has_plan_caps = max_categories is not None or max_dishes is not None
 
         active_items = MenuItem.objects.filter(
             restaurant=restaurant,
             is_active=True,
         ).order_by("display_order", "name")
-        active_items = _apply_common_item_filters(active_items, request.query_params)
+
+        if has_plan_caps:
+            dietary_type, special, search = _extract_item_filter_values(request.query_params)
+        else:
+            active_items = _apply_common_item_filters(active_items, request.query_params)
+            dietary_type, special, search = "", None, ""
 
         categories = (
             Category.objects.filter(restaurant=restaurant)
@@ -389,11 +455,20 @@ class PublicMenuDetailView(APIView):
 
         available_today = []
         all_dishes = []
-        for category in categories:
-            if not category.active_items:
+        groups = select_visible_menu_groups(categories, max_categories, max_dishes)
+
+        for category, visible_items in groups:
+            if has_plan_caps and (dietary_type or special is not None or search):
+                visible_items = [
+                    item
+                    for item in visible_items
+                    if _item_matches_filters(item, dietary_type, special, search)
+                ]
+            if not visible_items:
                 continue
-            all_dishes.append(self._category_group(category, category.active_items))
-            today_items = [item for item in category.active_items if item.is_available_today]
+
+            all_dishes.append(self._category_group(category, visible_items))
+            today_items = [item for item in visible_items if item.is_available_today]
             if today_items:
                 available_today.append(self._category_group(category, today_items))
 
@@ -442,6 +517,8 @@ class PublicMenuVisitView(APIView):
                 update_fields["unique_visitors"] = F("unique_visitors") + 1
             if source == "qr":
                 update_fields["qr_scans"] = F("qr_scans") + 1
+            elif source == "nfc":
+                update_fields["nfc_taps"] = F("nfc_taps") + 1
             else:
                 update_fields["home_visits"] = F("home_visits") + 1
 
