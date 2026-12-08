@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError
@@ -314,6 +315,7 @@ class StaffMenuAPITests(APITestCase):
 
 class PublicMenuAPITests(APITestCase):
     def setUp(self):
+        cache.clear()
         self.staff = User.objects.create_user(
             username="kitchen_staff",
             email="kitchen@example.com",
@@ -504,8 +506,8 @@ class PublicMenuAPITests(APITestCase):
         self.assertTrue(etag)
         self.assertEqual(first.headers.get("Cache-Control"), "no-cache")
 
-        # Unchanged poll returns 304 Not Modified in a single DB query
-        with self.assertNumQueries(1):
+        # Unchanged poll returns 304 Not Modified from cache with 0 DB queries
+        with self.assertNumQueries(0):
             not_modified = self.client.get(self.url, HTTP_IF_NONE_MATCH=etag)
         self.assertEqual(not_modified.status_code, status.HTTP_304_NOT_MODIFIED)
         self.assertEqual(not_modified.headers.get("ETag"), etag)
@@ -1285,3 +1287,184 @@ class SubscriptionPlanAndTrialTests(APITestCase):
             format="json",
         )
         self.assertEqual(fourth_cat.status_code, status.HTTP_403_FORBIDDEN)
+
+
+class PublicMenuCacheTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.staff = User.objects.create_user(
+            username="cache_staff",
+            email="cache_staff@example.com",
+            password="StrongPassword!1",
+        )
+        self.restaurant = Restaurant.objects.create(
+            name="Rush Bistro",
+            currency="INR",
+            subscription_tier=Restaurant.SubscriptionTier.MONTHLY,
+        )
+        self.restaurant.staff.add(self.staff)
+        self.starters = Category.objects.create(
+            restaurant=self.restaurant,
+            name="Starters",
+            display_order=1,
+        )
+        self.paneer = MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.starters,
+            name="Paneer Tikka",
+            description="Chargrilled cottage cheese",
+            price=Decimal("240.00"),
+            dietary_type=MenuItem.DietaryType.VEG,
+            is_special=True,
+            is_available_today=True,
+        )
+        self.wings = MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.starters,
+            name="Spicy Wings",
+            description="Crispy chicken wings",
+            price=Decimal("280.00"),
+            dietary_type=MenuItem.DietaryType.NON_VEG,
+            is_special=False,
+            is_available_today=True,
+        )
+        self.url = reverse("public-menu-detail", args=[self.restaurant.slug])
+
+    def tearDown(self):
+        cache.clear()
+        super().tearDown()
+
+    def test_warm_cache_serves_unfiltered_and_filtered_scans_with_zero_db_queries(self):
+        # Cold request populates cache in 3 queries
+        with self.assertNumQueries(3):
+            cold = self.client.get(self.url)
+        self.assertEqual(cold.status_code, status.HTTP_200_OK)
+
+        # Warm QR scans (unfiltered and filtered) hit cache with 0 DB queries
+        with self.assertNumQueries(0):
+            warm = self.client.get(self.url)
+            warm_veg = self.client.get(self.url, {"dietary_type": "VEG"})
+            warm_special = self.client.get(self.url, {"is_special": "true"})
+            warm_search = self.client.get(self.url, {"search": "wings"})
+
+        self.assertEqual(warm.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(warm.data["all_dishes"][0]["items"]), 2)
+        self.assertEqual([i["name"] for i in warm_veg.data["all_dishes"][0]["items"]], ["Paneer Tikka"])
+        self.assertEqual(
+            [i["name"] for i in warm_special.data["all_dishes"][0]["items"]],
+            ["Paneer Tikka"],
+        )
+        self.assertEqual(
+            [i["name"] for i in warm_search.data["all_dishes"][0]["items"]],
+            ["Spicy Wings"],
+        )
+
+    def test_negative_cache_for_missing_slug_and_invalidation_when_created(self):
+        missing_url = reverse("public-menu-detail", args=["late-opening-cafe"])
+        with self.assertNumQueries(1):
+            first = self.client.get(missing_url)
+        self.assertEqual(first.status_code, status.HTTP_404_NOT_FOUND)
+
+        with self.assertNumQueries(0):
+            second = self.client.get(missing_url)
+        self.assertEqual(second.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Creating a restaurant with that slug invalidates the negative cache
+        Restaurant.objects.create(name="Late Opening Cafe")
+        created_res = self.client.get(missing_url)
+        self.assertEqual(created_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(created_res.data["name"], "Late Opening Cafe")
+
+    def test_bulk_availability_category_and_slug_rename_invalidate_cache(self):
+        # Warm the cache
+        self.assertEqual(self.client.get(self.url).status_code, status.HTTP_200_OK)
+
+        # Bulk availability uses queryset.update() and must invalidate cache explicitly
+        self.client.force_authenticate(user=self.staff)
+        bulk_res = self.client.post(
+            reverse("staff-item-bulk-availability"),
+            {"item_ids": [self.paneer.id, self.wings.id], "is_available_today": False},
+            format="json",
+        )
+        self.assertEqual(bulk_res.status_code, status.HTTP_200_OK)
+        self.client.force_authenticate(user=None)
+
+        after_bulk = self.client.get(self.url)
+        self.assertEqual(after_bulk.data["available_today"], [])
+
+        # Category rename invalidates cache via signal
+        self.starters.name = "Appetizers"
+        self.starters.save(update_fields=["name", "updated_at"])
+        after_cat = self.client.get(self.url)
+        self.assertEqual(after_cat.data["all_dishes"][0]["name"], "Appetizers")
+
+        # Restaurant slug rename invalidates both old and new slugs
+        old_url = self.url
+        self.restaurant.slug = "rush-bistro-new"
+        self.restaurant.save(update_fields=["slug", "updated_at"])
+        self.assertEqual(self.client.get(old_url).status_code, status.HTTP_404_NOT_FOUND)
+        new_res = self.client.get(reverse("public-menu-detail", args=["rush-bistro-new"]))
+        self.assertEqual(new_res.status_code, status.HTTP_200_OK)
+
+    def test_fail_open_when_cache_backend_is_unavailable(self):
+        with (
+            patch("menu.services.menu_cache.cache.get", side_effect=ConnectionError("Redis down")),
+            patch("menu.services.menu_cache.cache.set", side_effect=ConnectionError("Redis down")),
+            patch("menu.services.menu_cache.cache.add", side_effect=ConnectionError("Redis down")),
+        ):
+            res = self.client.get(self.url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.data["name"], "Rush Bistro")
+
+    def test_singleflight_lock_waits_for_leader_instead_of_hitting_db_again(self):
+        from menu.services.menu_cache import get_or_load_public_menu, menu_data_cache_key
+
+        loader_calls = 0
+
+        def fake_loader():
+            nonlocal loader_calls
+            loader_calls += 1
+            return {"found": True, "etag_base": "x", "payload": {"name": "Rush Bistro"}}, 300
+
+        # Simulate another worker holding the lock and populating the cache during poll sleep
+        def populate_during_sleep(_seconds):
+            cache.set(
+                menu_data_cache_key(self.restaurant.slug),
+                {"found": True, "etag_base": "leader", "payload": {"name": "From Leader"}},
+                timeout=300,
+            )
+
+        with (
+            patch("menu.services.menu_cache.cache.add", return_value=False),
+            patch("menu.services.menu_cache.time.sleep", side_effect=populate_during_sleep),
+        ):
+            result = get_or_load_public_menu(self.restaurant.slug, fake_loader)
+
+        self.assertEqual(loader_calls, 0)
+        self.assertEqual(result["payload"]["name"], "From Leader")
+
+    def test_concurrent_invalidation_marker_prevents_stale_cache_write(self):
+        from menu.services.menu_cache import (
+            get_or_load_public_menu,
+            invalidate_public_menu_cache,
+            menu_data_cache_key,
+        )
+
+        def stale_loader():
+            # Simulate a staff mutation committing while this DB read was in flight
+            invalidate_public_menu_cache(self.restaurant.slug)
+            return {"found": True, "etag_base": "stale", "payload": {"name": "Stale"}}, 300
+
+        result = get_or_load_public_menu(self.restaurant.slug, stale_loader)
+        self.assertEqual(result["payload"]["name"], "Stale")
+        # Stale snapshot must NOT have been persisted into the cache
+        self.assertIsNone(cache.get(menu_data_cache_key(self.restaurant.slug)))
+
+    def test_snapshot_ttl_clamps_to_upcoming_trial_expiry(self):
+        from menu.services.menu_cache import calculate_snapshot_ttl
+
+        self.restaurant.subscription_tier = Restaurant.SubscriptionTier.TRIAL
+        self.restaurant.trial_ends_at = timezone.now() + timedelta(seconds=12)
+        ttl = calculate_snapshot_ttl(self.restaurant)
+        self.assertGreaterEqual(ttl, 1)
+        self.assertLessEqual(ttl, 12)

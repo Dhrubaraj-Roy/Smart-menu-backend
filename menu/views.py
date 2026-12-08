@@ -4,6 +4,7 @@ import hashlib
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery
+from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.http import parse_etags
@@ -43,6 +44,14 @@ from .services.cloudinary_service import (
     destroy_asset,
     get_slot_config,
     validate_slot_public_id,
+)
+from .services.menu_cache import (
+    build_etag_base,
+    build_public_menu_etag,
+    calculate_snapshot_ttl,
+    filter_menu_payload,
+    get_or_load_public_menu,
+    invalidate_public_menu_cache_many,
 )
 
 
@@ -86,10 +95,9 @@ def _extract_item_filter_values(params):
     return dietary_type, special, search
 
 
-def _apply_extracted_item_filters(
-    queryset, dietary_type: str, special: bool | None, search: str
-):
-    """Apply already-validated dietary, special, and search filters to a MenuItem queryset."""
+def _apply_common_item_filters(queryset, params):
+    """Apply shared optional dietary, special, and search filters to MenuItem querysets."""
+    dietary_type, special, search = _extract_item_filter_values(params)
     if dietary_type:
         queryset = queryset.filter(dietary_type=dietary_type)
     if special is not None:
@@ -99,59 +107,6 @@ def _apply_extracted_item_filters(
             Q(name__icontains=search) | Q(description__icontains=search)
         )
     return queryset
-
-
-def _apply_common_item_filters(queryset, params):
-    """Apply shared optional dietary, special, and search filters to MenuItem querysets."""
-    dietary_type, special, search = _extract_item_filter_values(params)
-    return _apply_extracted_item_filters(queryset, dietary_type, special, search)
-
-
-def _build_public_menu_etag(
-    restaurant: Restaurant,
-    dietary_type: str,
-    special: bool | None,
-    search: str,
-) -> str:
-    """Build a strong ETag reflecting restaurant, category, item, and filter state."""
-    cat_max = getattr(restaurant, "category_max_updated", None)
-    cat_count = getattr(restaurant, "category_count", 0) or 0
-    item_max = getattr(restaurant, "item_max_updated", None)
-    item_count = getattr(restaurant, "item_count", 0) or 0
-    avail_count = getattr(restaurant, "available_item_count", 0) or 0
-
-    raw = "|".join(
-        [
-            str(restaurant.pk),
-            restaurant.updated_at.isoformat() if restaurant.updated_at else "",
-            str(int(restaurant.is_open)),
-            restaurant.effective_tier,
-            str(int(restaurant.should_show_branding)),
-            str(cat_count),
-            cat_max.isoformat() if cat_max else "",
-            str(item_count),
-            item_max.isoformat() if item_max else "",
-            str(avail_count),
-            dietary_type,
-            "" if special is None else str(int(special)),
-            search,
-        ]
-    )
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-    return f'"{digest}"'
-
-
-def _item_matches_filters(item: MenuItem, dietary_type: str, special: bool | None, search: str) -> bool:
-    """Apply public menu item filters in memory after enforcing plan visibility caps."""
-    if dietary_type and item.dietary_type != dietary_type:
-        return False
-    if special is not None and item.is_special != special:
-        return False
-    if search:
-        needle = search.lower()
-        if needle not in item.name.lower() and needle not in (item.description or "").lower():
-            return False
-    return True
 
 
 _BOT_UA_MARKERS = (
@@ -446,6 +401,10 @@ class StaffMenuItemViewSet(_StaffActivityMixin, viewsets.ModelViewSet):
             is_available_today=is_available_today,
             updated_at=timezone.now(),
         )
+        if updated_count:
+            invalidate_public_menu_cache_many(
+                item.restaurant.slug for item in assigned_items
+            )
         return Response(
             {
                 "updated_count": updated_count,
@@ -471,7 +430,7 @@ class PublicMenuDetailView(APIView):
         }
 
     @staticmethod
-    def _get_restaurant_with_etag_meta(slug: str) -> Restaurant:
+    def _get_restaurant_with_etag_meta(slug: str) -> Restaurant | None:
         category_agg = (
             Category.objects.filter(restaurant_id=OuterRef("pk"))
             .order_by()
@@ -491,7 +450,7 @@ class PublicMenuDetailView(APIView):
             .order_by()
             .values("restaurant_id")
         )
-        return get_object_or_404(
+        return (
             Restaurant.objects.annotate(
                 category_count=Subquery(category_agg.annotate(c=Count("id")).values("c")[:1]),
                 category_max_updated=Subquery(
@@ -502,15 +461,62 @@ class PublicMenuDetailView(APIView):
                 available_item_count=Subquery(
                     active_available_agg.annotate(c=Count("id")).values("c")[:1]
                 ),
-            ),
-            slug=slug,
-            is_active=True,
+            )
+            .filter(slug=slug, is_active=True)
+            .first()
         )
+
+    @classmethod
+    def _load_snapshot(cls, slug: str) -> tuple[dict, int] | None:
+        restaurant = cls._get_restaurant_with_etag_meta(slug)
+        if restaurant is None:
+            return None
+
+        etag_base = build_etag_base(restaurant)
+        active_items = MenuItem.objects.filter(
+            restaurant=restaurant,
+            is_active=True,
+        ).order_by("display_order", "name")
+
+        categories = (
+            Category.objects.filter(restaurant=restaurant)
+            .order_by("display_order", "name")
+            .prefetch_related(
+                Prefetch("items", queryset=active_items, to_attr="active_items")
+            )
+        )
+
+        available_today = []
+        all_dishes = []
+        groups = select_visible_menu_groups(
+            categories, restaurant.max_categories, restaurant.max_dishes
+        )
+
+        for category, visible_items in groups:
+            all_dishes.append(cls._category_group(category, visible_items))
+            today_items = [item for item in visible_items if item.is_available_today]
+            if today_items:
+                available_today.append(cls._category_group(category, today_items))
+
+        restaurant.available_today = available_today
+        restaurant.all_dishes = all_dishes
+
+        snapshot = {
+            "found": True,
+            "etag_base": etag_base,
+            "payload": PublicRestaurantMenuSerializer(restaurant).data,
+        }
+        return snapshot, calculate_snapshot_ttl(restaurant)
 
     def get(self, request, slug: str):
         dietary_type, special, search = _extract_item_filter_values(request.query_params)
-        restaurant = self._get_restaurant_with_etag_meta(slug)
-        etag = _build_public_menu_etag(restaurant, dietary_type, special, search)
+        snapshot = get_or_load_public_menu(slug, lambda: self._load_snapshot(slug))
+        if not snapshot.get("found"):
+            raise Http404("No Restaurant matches the given query.")
+
+        etag = build_public_menu_etag(
+            snapshot["etag_base"], dietary_type, special, search
+        )
         response_headers = {
             "ETag": etag,
             "Cache-Control": "no-cache",
@@ -525,52 +531,11 @@ class PublicMenuDetailView(APIView):
                     headers=response_headers,
                 )
 
-        max_categories = restaurant.max_categories
-        max_dishes = restaurant.max_dishes
-        has_plan_caps = max_categories is not None or max_dishes is not None
-
-        active_items = MenuItem.objects.filter(
-            restaurant=restaurant,
-            is_active=True,
-        ).order_by("display_order", "name")
-
-        if not has_plan_caps:
-            active_items = _apply_extracted_item_filters(
-                active_items, dietary_type, special, search
-            )
-
-        categories = (
-            Category.objects.filter(restaurant=restaurant)
-            .order_by("display_order", "name")
-            .prefetch_related(
-                Prefetch("items", queryset=active_items, to_attr="active_items")
-            )
+        payload = filter_menu_payload(
+            snapshot["payload"], dietary_type, special, search
         )
-
-        available_today = []
-        all_dishes = []
-        groups = select_visible_menu_groups(categories, max_categories, max_dishes)
-
-        for category, visible_items in groups:
-            if has_plan_caps and (dietary_type or special is not None or search):
-                visible_items = [
-                    item
-                    for item in visible_items
-                    if _item_matches_filters(item, dietary_type, special, search)
-                ]
-            if not visible_items:
-                continue
-
-            all_dishes.append(self._category_group(category, visible_items))
-            today_items = [item for item in visible_items if item.is_available_today]
-            if today_items:
-                available_today.append(self._category_group(category, today_items))
-
-        restaurant.available_today = available_today
-        restaurant.all_dishes = all_dishes
-
         return Response(
-            PublicRestaurantMenuSerializer(restaurant).data,
+            payload,
             status=status.HTTP_200_OK,
             headers=response_headers,
         )

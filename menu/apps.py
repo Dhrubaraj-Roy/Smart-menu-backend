@@ -2,4 +2,7 @@ from django.apps import AppConfig
 
 
 class MenuConfig(AppConfig):
-    name = 'menu'
+    name = "menu"
+
+    def ready(self):
+        from . import signals  # noqa: F401
