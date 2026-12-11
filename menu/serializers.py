@@ -6,6 +6,8 @@ from .models import Category, MenuItem, Restaurant
 from .services.cloudinary_service import BRANDING_SLOTS
 
 _CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
+MAX_RESTAURANT_DESCRIPTION_LENGTH = 500
+MAX_RESTAURANT_DESCRIPTION_LINES = 5
 
 
 class _AssignedChoicesMixin:
@@ -97,7 +99,16 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
         )
 
     def validate_description(self, value: str) -> str:
-        return value.strip()
+        normalized = value.replace("\r\n", "\n").replace("\r", "\n").strip()
+        if len(normalized) > MAX_RESTAURANT_DESCRIPTION_LENGTH:
+            raise serializers.ValidationError(
+                f"Description must be {MAX_RESTAURANT_DESCRIPTION_LENGTH} characters or fewer."
+            )
+        if normalized and len(normalized.split("\n")) > MAX_RESTAURANT_DESCRIPTION_LINES:
+            raise serializers.ValidationError(
+                f"Description can have at most {MAX_RESTAURANT_DESCRIPTION_LINES} lines."
+            )
+        return normalized
 
     def validate_banner_alt(self, value: str) -> str:
         return value.strip()
