@@ -14,6 +14,7 @@ from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
+from core.observability import init_sentry, parse_sample_rate
 from core.versioning import load_version, resolve_commit_sha
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -350,3 +351,20 @@ LOGGING = {
         },
     },
 }
+
+# Sentry error tracking (active only when SENTRY_DSN is configured)
+SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
+SENTRY_ENVIRONMENT = (
+    os.getenv("SENTRY_ENVIRONMENT", "").strip()
+    or ("development" if DEBUG else "production")
+)
+SENTRY_TRACES_SAMPLE_RATE = parse_sample_rate(
+    os.getenv("SENTRY_TRACES_SAMPLE_RATE"),
+    default=0.0,
+)
+init_sentry(
+    dsn=SENTRY_DSN,
+    environment=SENTRY_ENVIRONMENT,
+    release=f"smart-menu@{APP_VERSION}+{APP_COMMIT}" if APP_COMMIT else f"smart-menu@{APP_VERSION}",
+    traces_sample_rate=SENTRY_TRACES_SAMPLE_RATE,
+)
