@@ -593,6 +593,43 @@ class StaffRestaurantProfileAPITests(APITestCase):
         self.assertEqual(bad_currency.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("currency", bad_currency.data)
 
+    def test_staff_restaurant_description_rejects_excessive_length_and_lines(self):
+        self.client.force_authenticate(user=self.staff)
+
+        too_long = self.client.patch(
+            self.detail_url,
+            {"description": "a" * 501},
+            format="json",
+        )
+        self.assertEqual(too_long.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("description", too_long.data)
+
+        too_many_lines = self.client.patch(
+            self.detail_url,
+            {"description": "\n".join(f"Line {i}" for i in range(1, 7))},
+            format="json",
+        )
+        self.assertEqual(too_many_lines.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("description", too_many_lines.data)
+
+        valid_boundary = self.client.patch(
+            self.detail_url,
+            {"description": "  Line 1\r\nLine 2\r\nLine 3\r\nLine 4\r\nLine 5  "},
+            format="json",
+        )
+        self.assertEqual(valid_boundary.status_code, status.HTTP_200_OK)
+        self.restaurant.refresh_from_db()
+        self.assertEqual(self.restaurant.description, "Line 1\nLine 2\nLine 3\nLine 4\nLine 5")
+
+        exact_max = self.client.patch(
+            self.detail_url,
+            {"description": "x" * 500},
+            format="json",
+        )
+        self.assertEqual(exact_max.status_code, status.HTTP_200_OK)
+        self.restaurant.refresh_from_db()
+        self.assertEqual(len(self.restaurant.description), 500)
+
     def test_staff_cannot_create_or_delete_restaurant_or_access_unassigned_restaurant(self):
         self.client.force_authenticate(user=self.staff)
         create_res = self.client.post(

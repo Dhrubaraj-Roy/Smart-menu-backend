@@ -14,6 +14,7 @@ from corsheaders.defaults import default_headers
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
+from core.observability import init_sentry, parse_sample_rate
 from core.versioning import load_version, resolve_commit_sha
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -260,6 +261,13 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
+    "DEFAULT_THROTTLE_RATES": {
+        "login": os.getenv("DRF_THROTTLE_LOGIN", "10/min"),
+        "login_identifier": os.getenv("DRF_THROTTLE_LOGIN_IDENTIFIER", "5/min"),
+        "token_refresh": os.getenv("DRF_THROTTLE_TOKEN_REFRESH", "30/min"),
+        "change_password": os.getenv("DRF_THROTTLE_CHANGE_PASSWORD", "10/min"),
+    },
+    "NUM_PROXIES": env_int("DRF_NUM_PROXIES", default=0 if DEBUG else 1),
     "DEFAULT_RENDERER_CLASSES": (
         ["rest_framework.renderers.JSONRenderer", "rest_framework.renderers.BrowsableAPIRenderer"]
         if DEBUG
@@ -303,3 +311,60 @@ if not DEBUG:
     SECURE_CONTENT_TYPE_NOSNIFF = True
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# Logging
+# Ensure unhandled 500 tracebacks and app warnings always reach stdout/stderr when DEBUG=False.
+DJANGO_LOG_LEVEL = os.getenv("DJANGO_LOG_LEVEL", "INFO").upper()
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "standard": {
+            "format": "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "standard",
+        },
+    },
+    "root": {
+        "handlers": ["console"],
+        "level": DJANGO_LOG_LEVEL,
+    },
+    "loggers": {
+        "django": {
+            "handlers": ["console"],
+            "level": DJANGO_LOG_LEVEL,
+            "propagate": False,
+        },
+        "django.request": {
+            "handlers": ["console"],
+            "level": "ERROR",
+            "propagate": False,
+        },
+        "django.security": {
+            "handlers": ["console"],
+            "level": "WARNING",
+            "propagate": False,
+        },
+    },
+}
+
+# Sentry error tracking (active only when SENTRY_DSN is configured)
+SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
+SENTRY_ENVIRONMENT = (
+    os.getenv("SENTRY_ENVIRONMENT", "").strip()
+    or ("development" if DEBUG else "production")
+)
+SENTRY_TRACES_SAMPLE_RATE = parse_sample_rate(
+    os.getenv("SENTRY_TRACES_SAMPLE_RATE"),
+    default=0.0,
+)
+init_sentry(
+    dsn=SENTRY_DSN,
+    environment=SENTRY_ENVIRONMENT,
+    release=f"smart-menu@{APP_VERSION}+{APP_COMMIT}" if APP_COMMIT else f"smart-menu@{APP_VERSION}",
+    traces_sample_rate=SENTRY_TRACES_SAMPLE_RATE,
+)
