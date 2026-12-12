@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
+from core.observability import init_sentry, parse_sample_rate
 from core.versioning import load_version, parse_semver, resolve_commit_sha, validate_semver
 from scripts.bump_version import bump_semver, detect_bump_level
 
@@ -122,3 +124,63 @@ class ReleaseBumpScriptTests(SimpleTestCase):
         )
         self.assertIn("version=", result.stdout)
         self.assertIn("tag=v", result.stdout)
+
+
+class ProductionLoggingTests(SimpleTestCase):
+    @override_settings(DEBUG=False)
+    def test_django_request_errors_log_to_console_when_debug_is_false(self):
+        request_logger = logging.getLogger("django.request")
+        self.assertTrue(request_logger.isEnabledFor(logging.ERROR))
+        console_handlers = [
+            handler
+            for handler in request_logger.handlers
+            if isinstance(handler, logging.StreamHandler)
+        ]
+        self.assertTrue(console_handlers)
+
+        record = request_logger.makeRecord(
+            name="django.request",
+            level=logging.ERROR,
+            fn=__file__,
+            lno=1,
+            msg="Internal Server Error: /api/staff/items/",
+            args=(),
+            exc_info=None,
+        )
+        self.assertTrue(all(handler.filter(record) for handler in console_handlers))
+
+
+class SentryObservabilityTests(SimpleTestCase):
+    def test_parse_sample_rate_validates_range_and_format(self):
+        self.assertEqual(parse_sample_rate(None, default=0.0), 0.0)
+        self.assertEqual(parse_sample_rate("  ", default=0.25), 0.25)
+        self.assertEqual(parse_sample_rate("0.2"), 0.2)
+        for bad in ("abc", "-0.1", "1.5"):
+            with self.assertRaises(ImproperlyConfigured):
+                parse_sample_rate(bad)
+
+    def test_init_sentry_noop_without_dsn_and_configures_with_dsn(self):
+        with patch("core.observability.sentry_sdk.init") as mock_init:
+            enabled = init_sentry(
+                dsn="   ",
+                environment="production",
+                release="smart-menu@1.1.0",
+            )
+            self.assertFalse(enabled)
+            mock_init.assert_not_called()
+
+            enabled = init_sentry(
+                dsn="https://public@example.ingest.sentry.io/123",
+                environment="production",
+                release="smart-menu@1.1.0+abc1234",
+                traces_sample_rate=0.1,
+            )
+            self.assertTrue(enabled)
+            mock_init.assert_called_once()
+            kwargs = mock_init.call_args.kwargs
+            self.assertEqual(kwargs["dsn"], "https://public@example.ingest.sentry.io/123")
+            self.assertEqual(kwargs["environment"], "production")
+            self.assertEqual(kwargs["release"], "smart-menu@1.1.0+abc1234")
+            self.assertEqual(kwargs["traces_sample_rate"], 0.1)
+            self.assertFalse(kwargs["send_default_pii"])
+            self.assertEqual(len(kwargs["integrations"]), 1)

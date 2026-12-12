@@ -11,5 +11,6 @@ psycopg-binary==3.3.9
 python-dotenv==1.2.4
 PyJWT==2.15.1
 redis==5.2.1
+sentry-sdk==3.1.0
 sqlparse==0.6.1
 whitenoise==6.12.0

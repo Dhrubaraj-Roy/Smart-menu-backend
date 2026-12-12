@@ -1,5 +1,9 @@
+from unittest.mock import patch
+
+from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.core.cache import cache
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -28,6 +32,8 @@ class CustomUserModelTests(TestCase):
 
 class StaffAuthAPITests(APITestCase):
     def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
         self.login_url = reverse("auth-login")
         self.refresh_url = reverse("auth-refresh")
         self.me_url = reverse("auth-me")
@@ -134,3 +140,50 @@ class StaffAuthAPITests(APITestCase):
             format="json",
         )
         self.assertEqual(relogin.status_code, status.HTTP_200_OK)
+
+    def test_login_throttles_by_identifier_across_ips(self):
+        with override_settings(REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 1}):
+            for idx in range(5):
+                response = self.client.post(
+                    self.login_url,
+                    {"username": "Target@example.com", "password": "wrong"},
+                    format="json",
+                    HTTP_X_FORWARDED_FOR=f"198.51.100.{idx + 1}",
+                )
+                self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+            blocked = self.client.post(
+                self.login_url,
+                {"username": "target@example.com", "password": "wrong"},
+                format="json",
+                HTTP_X_FORWARDED_FOR="198.51.100.99",
+            )
+            self.assertEqual(blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_login_throttles_by_ip_even_with_spoofed_forwarded_for(self):
+        with override_settings(REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 1}):
+            for idx in range(10):
+                response = self.client.post(
+                    self.login_url,
+                    {"username": f"user_{idx}", "password": "wrong"},
+                    format="json",
+                    HTTP_X_FORWARDED_FOR=f"203.0.113.{idx + 1}, 192.0.2.50",
+                )
+                self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+
+            blocked = self.client.post(
+                self.login_url,
+                {"username": "user_extra", "password": "wrong"},
+                format="json",
+                HTTP_X_FORWARDED_FOR="203.0.113.250, 192.0.2.50",
+            )
+            self.assertEqual(blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+    def test_login_fails_open_if_throttle_cache_errors(self):
+        with patch("django.core.cache.backends.locmem.LocMemCache.get", side_effect=RuntimeError("cache down")):
+            response = self.client.post(
+                self.login_url,
+                {"username": "nobody", "password": "wrong"},
+                format="json",
+            )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
