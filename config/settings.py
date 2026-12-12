@@ -260,6 +260,13 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": [
         "rest_framework.permissions.IsAuthenticated",
     ],
+    "DEFAULT_THROTTLE_RATES": {
+        "login": os.getenv("DRF_THROTTLE_LOGIN", "10/min"),
+        "login_identifier": os.getenv("DRF_THROTTLE_LOGIN_IDENTIFIER", "5/min"),
+        "token_refresh": os.getenv("DRF_THROTTLE_TOKEN_REFRESH", "30/min"),
+        "change_password": os.getenv("DRF_THROTTLE_CHANGE_PASSWORD", "10/min"),
+    },
+    "NUM_PROXIES": env_int("DRF_NUM_PROXIES", default=0 if DEBUG else 1),
     "DEFAULT_RENDERER_CLASSES": (
         ["rest_framework.renderers.JSONRenderer", "rest_framework.renderers.BrowsableAPIRenderer"]
         if DEBUG
