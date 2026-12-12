@@ -1,3 +1,4 @@
+import logging
 from pathlib import Path
 import subprocess
 import sys
@@ -122,3 +123,27 @@ class ReleaseBumpScriptTests(SimpleTestCase):
         )
         self.assertIn("version=", result.stdout)
         self.assertIn("tag=v", result.stdout)
+
+
+class ProductionLoggingTests(SimpleTestCase):
+    @override_settings(DEBUG=False)
+    def test_django_request_errors_log_to_console_when_debug_is_false(self):
+        request_logger = logging.getLogger("django.request")
+        self.assertTrue(request_logger.isEnabledFor(logging.ERROR))
+        console_handlers = [
+            handler
+            for handler in request_logger.handlers
+            if isinstance(handler, logging.StreamHandler)
+        ]
+        self.assertTrue(console_handlers)
+
+        record = request_logger.makeRecord(
+            name="django.request",
+            level=logging.ERROR,
+            fn=__file__,
+            lno=1,
+            msg="Internal Server Error: /api/staff/items/",
+            args=(),
+            exc_info=None,
+        )
+        self.assertTrue(all(handler.filter(record) for handler in console_handlers))
