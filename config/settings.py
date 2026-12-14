@@ -115,6 +115,7 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = "config.wsgi.application"
+ASGI_APPLICATION = "config.asgi.application"
 
 # Database
 # Uses DATABASE_URL (e.g. Neon PostgreSQL) when set; falls back to SQLite only in local DEBUG mode.
@@ -266,6 +267,7 @@ REST_FRAMEWORK = {
         "login_identifier": os.getenv("DRF_THROTTLE_LOGIN_IDENTIFIER", "5/min"),
         "token_refresh": os.getenv("DRF_THROTTLE_TOKEN_REFRESH", "30/min"),
         "change_password": os.getenv("DRF_THROTTLE_CHANGE_PASSWORD", "10/min"),
+        "public_order": os.getenv("DRF_THROTTLE_PUBLIC_ORDER", "120/hour"),
     },
     "NUM_PROXIES": env_int("DRF_NUM_PROXIES", default=0 if DEBUG else 1),
     "DEFAULT_RENDERER_CLASSES": (

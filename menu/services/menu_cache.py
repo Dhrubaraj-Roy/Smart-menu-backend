@@ -83,6 +83,7 @@ def build_etag_base(restaurant) -> str:
             str(restaurant.pk),
             restaurant.updated_at.isoformat() if restaurant.updated_at else "",
             str(int(restaurant.is_open)),
+            str(int(restaurant.table_ordering_enabled)),
             restaurant.effective_tier,
             str(int(restaurant.should_show_branding)),
             str(cat_count),

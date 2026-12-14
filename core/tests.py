@@ -182,5 +182,12 @@ class SentryObservabilityTests(SimpleTestCase):
             self.assertEqual(kwargs["environment"], "production")
             self.assertEqual(kwargs["release"], "smart-menu@1.1.0+abc1234")
             self.assertEqual(kwargs["traces_sample_rate"], 0.1)
-            self.assertFalse(kwargs["send_default_pii"])
+            self.assertEqual(
+                kwargs.get("data_collection"),
+                {
+                    "user_info": False,
+                    "cookies": {"mode": "off"},
+                    "http_bodies": [],
+                },
+            )
             self.assertEqual(len(kwargs["integrations"]), 1)

@@ -5,6 +5,7 @@ from django.dispatch import receiver
 
 from .models import Category, MenuItem, Restaurant
 from .services.menu_cache import invalidate_public_menu_cache, invalidate_public_menu_cache_many
+from .services.realtime import publish_menu_updated
 
 
 def _resolve_restaurant_slug(instance) -> str | None:
@@ -36,20 +37,48 @@ def capture_previous_restaurant_slug(sender, instance: Restaurant, update_fields
 def invalidate_cache_on_restaurant_save(sender, instance: Restaurant, **kwargs):
     previous_slug = getattr(instance, "_previous_slug", None)
     invalidate_public_menu_cache_many((previous_slug, instance.slug))
+    if previous_slug and previous_slug != instance.slug:
+        publish_menu_updated(
+            restaurant_id=instance.id,
+            slug=previous_slug,
+            reason="restaurant_updated",
+        )
+    publish_menu_updated(
+        restaurant_id=instance.id,
+        slug=instance.slug,
+        reason="restaurant_updated",
+    )
 
 
 @receiver(post_delete, sender=Restaurant)
 def invalidate_cache_on_restaurant_delete(sender, instance: Restaurant, **kwargs):
     invalidate_public_menu_cache(instance.slug)
+    publish_menu_updated(
+        restaurant_id=instance.id,
+        slug=instance.slug,
+        reason="restaurant_deleted",
+    )
 
 
 @receiver(post_save, sender=Category)
 @receiver(post_delete, sender=Category)
 def invalidate_cache_on_category_change(sender, instance: Category, **kwargs):
-    invalidate_public_menu_cache(_resolve_restaurant_slug(instance))
+    slug = _resolve_restaurant_slug(instance)
+    invalidate_public_menu_cache(slug)
+    publish_menu_updated(
+        restaurant_id=instance.restaurant_id,
+        slug=slug,
+        reason="category_updated",
+    )
 
 
 @receiver(post_save, sender=MenuItem)
 @receiver(post_delete, sender=MenuItem)
 def invalidate_cache_on_menu_item_change(sender, instance: MenuItem, **kwargs):
-    invalidate_public_menu_cache(_resolve_restaurant_slug(instance))
+    slug = _resolve_restaurant_slug(instance)
+    invalidate_public_menu_cache(slug)
+    publish_menu_updated(
+        restaurant_id=instance.restaurant_id,
+        slug=slug,
+        reason="menu_item_updated",
+    )

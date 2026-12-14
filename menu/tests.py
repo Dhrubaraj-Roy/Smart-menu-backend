@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 from decimal import Decimal
 import tempfile
@@ -9,11 +10,12 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.management import call_command
 from django.db import IntegrityError
-from django.test import TestCase, override_settings
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import AccessToken
 
 from .models import (
     Category,
@@ -21,6 +23,9 @@ from .models import (
     MenuItem,
     Restaurant,
     RestaurantDailyStats,
+    TableBill,
+    TableOrder,
+    TableOrderItem,
 )
 
 User = get_user_model()
@@ -1505,3 +1510,808 @@ class PublicMenuCacheTests(APITestCase):
         ttl = calculate_snapshot_ttl(self.restaurant)
         self.assertGreaterEqual(ttl, 1)
         self.assertLessEqual(ttl, 12)
+
+
+class TableOrderingAndBillingTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.staff_a = User.objects.create_user(
+            username="chef_a",
+            email="chefa@example.com",
+            password="strong-password-123",
+        )
+        self.staff_b = User.objects.create_user(
+            username="chef_b",
+            email="chefb@example.com",
+            password="strong-password-123",
+        )
+        self.restaurant_a = Restaurant.objects.create(
+            name="Noodle House",
+            slug="noodle-house",
+            currency="INR",
+            subscription_tier=Restaurant.SubscriptionTier.MONTHLY,
+        )
+        self.restaurant_a.staff.add(self.staff_a)
+
+        self.restaurant_b = Restaurant.objects.create(
+            name="Other Bistro",
+            slug="other-bistro",
+            currency="USD",
+        )
+        self.restaurant_b.staff.add(self.staff_b)
+
+        self.cat_a = Category.objects.create(
+            restaurant=self.restaurant_a,
+            name="Noodles",
+            display_order=1,
+        )
+        self.chow_mein = MenuItem.objects.create(
+            restaurant=self.restaurant_a,
+            category=self.cat_a,
+            name="Veg Chow Mein",
+            price=Decimal("160.00"),
+            is_available_today=True,
+            is_active=True,
+        )
+        self.momos = MenuItem.objects.create(
+            restaurant=self.restaurant_a,
+            category=self.cat_a,
+            name="Steamed Momos",
+            price=Decimal("120.00"),
+            is_available_today=True,
+            is_active=True,
+        )
+        self.sold_out = MenuItem.objects.create(
+            restaurant=self.restaurant_a,
+            category=self.cat_a,
+            name="Sold Out Soup",
+            price=Decimal("90.00"),
+            is_available_today=False,
+            is_active=True,
+        )
+
+        self.cat_b = Category.objects.create(
+            restaurant=self.restaurant_b,
+            name="Sides",
+            display_order=1,
+        )
+        self.other_item = MenuItem.objects.create(
+            restaurant=self.restaurant_b,
+            category=self.cat_b,
+            name="Garlic Bread",
+            price=Decimal("5.00"),
+            is_available_today=True,
+            is_active=True,
+        )
+
+    def _orders_url(self, slug="noodle-house", table="5"):
+        return reverse("public-table-orders", kwargs={"slug": slug, "table_number": table})
+
+    def test_customer_can_place_table_order_and_prices_are_computed_server_side(self):
+        response = self.client.post(
+            self._orders_url(),
+            {
+                "items": [
+                    {"menu_item_id": self.chow_mein.id, "quantity": 2, "unit_price": "0.01"},
+                    {"menu_item_id": self.momos.id, "quantity": 1},
+                ],
+                "customer_note": "Less spicy please",
+                "client_token": "guest-session-token-1234",
+                "idempotency_key": "idem-order-1",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        data = response.json()
+        self.assertEqual(data["order_number"], 1)
+        self.assertEqual(data["table_number"], "5")
+        self.assertEqual(data["status"], TableOrder.Status.PENDING)
+        self.assertEqual(data["total_amount"], "440.00")
+        self.assertEqual(data["customer_note"], "Less spicy please")
+        self.assertEqual(len(data["items"]), 2)
+
+        # Idempotent retry returns the same order instead of creating a duplicate
+        retry = self.client.post(
+            self._orders_url(),
+            {
+                "items": [{"menu_item_id": self.chow_mein.id, "quantity": 2}],
+                "client_token": "guest-session-token-1234",
+                "idempotency_key": "idem-order-1",
+            },
+            format="json",
+        )
+        self.assertEqual(retry.status_code, status.HTTP_200_OK)
+        self.assertEqual(retry.json()["id"], data["id"])
+        self.assertEqual(TableOrder.objects.count(), 1)
+
+    def test_rejects_unavailable_cross_restaurant_free_hidden_and_closed_orders(self):
+        # Unavailable dish
+        resp = self.client.post(
+            self._orders_url(),
+            {"items": [{"menu_item_id": self.sold_out.id, "quantity": 1}]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Cross-restaurant dish
+        resp = self.client.post(
+            self._orders_url(),
+            {"items": [{"menu_item_id": self.other_item.id, "quantity": 1}]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Invalid table number
+        resp = self.client.post(
+            self._orders_url(table="table 5!"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Free-plan hidden category/dish cannot be ordered
+        self.restaurant_a.subscription_tier = Restaurant.SubscriptionTier.FREE
+        self.restaurant_a.save(update_fields=["subscription_tier"])
+        for idx in range(3):
+            extra_cat = Category.objects.create(
+                restaurant=self.restaurant_a,
+                name=f"Extra Cat {idx}",
+                display_order=idx + 2,
+            )
+            MenuItem.objects.create(
+                restaurant=self.restaurant_a,
+                category=extra_cat,
+                name=f"Extra Dish {idx}",
+                price=Decimal("50.00"),
+                is_available_today=True,
+                is_active=True,
+            )
+        hidden_item = MenuItem.objects.get(name="Extra Dish 2")
+        resp = self.client.post(
+            self._orders_url(),
+            {"items": [{"menu_item_id": hidden_item.id, "quantity": 1}]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Closed restaurant
+        self.restaurant_a.is_open = False
+        self.restaurant_a.save(update_fields=["is_open"])
+        resp = self.client.post(
+            self._orders_url(),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}]},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_409_CONFLICT)
+
+    def test_kitchen_accept_reject_billing_and_mark_paid_closes_session(self):
+        token = "table-5-session-abc123"
+        # Round 1
+        r1 = self.client.post(
+            self._orders_url(table="5"),
+            {
+                "items": [{"menu_item_id": self.chow_mein.id, "quantity": 2}],
+                "client_token": token,
+            },
+            format="json",
+        ).json()
+        # Round 2
+        r2 = self.client.post(
+            self._orders_url(table="5"),
+            {
+                "items": [{"menu_item_id": self.momos.id, "quantity": 1}],
+                "client_token": token,
+            },
+            format="json",
+        ).json()
+        # Unwanted/fake order
+        r3 = self.client.post(
+            self._orders_url(table="5"),
+            {
+                "items": [{"menu_item_id": self.chow_mein.id, "quantity": 5}],
+                "client_token": "fake-remote-token-9999",
+            },
+            format="json",
+        ).json()
+
+        # Staff B cannot access Restaurant A's orders
+        self.client.force_authenticate(user=self.staff_b)
+        b_list = self.client.get("/api/staff/orders/").json()
+        self.assertEqual(len(b_list), 0)
+        b_transition = self.client.patch(
+            f"/api/staff/orders/{r1['id']}/status/",
+            {"status": "preparing"},
+            format="json",
+        )
+        self.assertEqual(b_transition.status_code, status.HTTP_404_NOT_FOUND)
+
+        # Staff A checks summary
+        self.client.force_authenticate(user=self.staff_a)
+        summary = self.client.get(
+            f"/api/staff/orders/summary/?restaurant={self.restaurant_a.id}"
+        ).json()
+        self.assertEqual(summary["pending_count"], 3)
+        self.assertEqual(summary["open_bills_count"], 0)
+
+        # Reject fake order r3 -> never enters bill
+        reject_resp = self.client.patch(
+            f"/api/staff/orders/{r3['id']}/status/",
+            {"status": "rejected"},
+            format="json",
+        )
+        self.assertEqual(reject_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(reject_resp.json()["status"], "rejected")
+        self.assertIsNone(reject_resp.json()["bill"])
+
+        # Accept r1 & r2 -> aggregate into one simple-sum TableBill (320 + 120 = 440)
+        self.client.patch(
+            f"/api/staff/orders/{r1['id']}/status/",
+            {"status": "preparing"},
+            format="json",
+        )
+        self.client.patch(
+            f"/api/staff/orders/{r2['id']}/status/",
+            {"status": "preparing"},
+            format="json",
+        )
+
+        bills = self.client.get(
+            f"/api/staff/bills/?restaurant={self.restaurant_a.id}&status=open"
+        ).json()
+        self.assertEqual(len(bills), 1)
+        bill_id = bills[0]["id"]
+        self.assertEqual(bills[0]["table_number"], "5")
+        self.assertEqual(bills[0]["total_amount"], "440.00")
+        self.assertEqual(len(bills[0]["orders"]), 2)
+
+        # Advance r1 -> ready -> served
+        self.client.patch(
+            f"/api/staff/orders/{r1['id']}/status/",
+            {"status": "ready"},
+            format="json",
+        )
+        served = self.client.patch(
+            f"/api/staff/orders/{r1['id']}/status/",
+            {"status": "served"},
+            format="json",
+        )
+        self.assertEqual(served.json()["status"], "served")
+
+        # Customer tracks own orders & bill total (r3 is not shown to this client_token)
+        self.client.force_authenticate(user=None)
+        guest_track = self.client.get(
+            f"{self._orders_url(table='5')}?client_token={token}"
+        ).json()
+        self.assertIsNone(guest_track["last_paid_bill"])
+        self.assertEqual(guest_track["active_bill"]["total_amount"], "440.00")
+        self.assertEqual(len(guest_track["orders"]), 2)
+
+        # Staff marks bill as paid -> settles lunch bill & auto-serves active accepted orders
+        self.client.force_authenticate(user=self.staff_a)
+        paid_resp = self.client.post(f"/api/staff/bills/{bill_id}/mark-paid/")
+        self.assertEqual(paid_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(paid_resp.json()["status"], "paid")
+        self.assertEqual(TableOrder.objects.get(pk=r2["id"]).status, TableOrder.Status.SERVED)
+
+        # Customer sees paid bill notice and empty active orders (lunch doesn't mix with dinner)
+        self.client.force_authenticate(user=None)
+        after_pay_track = self.client.get(
+            f"{self._orders_url(table='5')}?client_token={token}"
+        ).json()
+        self.assertIsNone(after_pay_track["active_bill"])
+        self.assertEqual(after_pay_track["last_paid_bill"]["total_amount"], "440.00")
+        self.assertEqual(after_pay_track["orders"], [])
+
+        # Returning customer at dinner using the same phone CAN order onto a fresh dinner bill
+        dinner_order = self.client.post(
+            self._orders_url(table="5"),
+            {
+                "items": [{"menu_item_id": self.momos.id, "quantity": 2}],
+                "client_token": token,
+            },
+            format="json",
+        )
+        self.assertEqual(dinner_order.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(dinner_order.json()["order_number"], 4)
+
+    def test_anti_disturbance_pending_cap_and_six_hour_rejection_cooldown(self):
+        spam_token = "spam-device-token-1111"
+
+        # Max 2 simultaneous pending orders per device token
+        o1 = self.client.post(
+            self._orders_url(table="2"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": spam_token},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+        )
+        o2 = self.client.post(
+            self._orders_url(table="2"),
+            {"items": [{"menu_item_id": self.momos.id, "quantity": 1}], "client_token": spam_token},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(o1.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(o2.status_code, status.HTTP_201_CREATED)
+
+        o3_blocked = self.client.post(
+            self._orders_url(table="2"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": spam_token},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(o3_blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertEqual(o3_blocked.json()["code"], "pending_limit")
+
+        # Kitchen rejects both orders -> triggers 6-hour cooldown on that device token
+        self.client.force_authenticate(user=self.staff_a)
+        self.client.patch(
+            f"/api/staff/orders/{o1.json()['id']}/status/",
+            {"status": "rejected"},
+            format="json",
+        )
+        self.client.patch(
+            f"/api/staff/orders/{o2.json()['id']}/status/",
+            {"status": "rejected"},
+            format="json",
+        )
+
+        self.client.force_authenticate(user=None)
+        cooldown_blocked = self.client.post(
+            self._orders_url(table="2"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": spam_token},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(cooldown_blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertEqual(cooldown_blocked.json()["code"], "order_cooldown")
+
+        # Switching to a 3rd incognito token from the same IP on the SAME table after a 3rd rejection
+        # triggers the (IP + table) cooldown
+        incognito_1 = self.client.post(
+            self._orders_url(table="2"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": "incognito-token-3333"},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(incognito_1.status_code, status.HTTP_201_CREATED)
+        self.client.force_authenticate(user=self.staff_a)
+        self.client.patch(
+            f"/api/staff/orders/{incognito_1.json()['id']}/status/",
+            {"status": "rejected"},
+            format="json",
+        )
+
+        self.client.force_authenticate(user=None)
+        table_ip_cooldown_blocked = self.client.post(
+            self._orders_url(table="2"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": "incognito-token-4444"},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(table_ip_cooldown_blocked.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertEqual(table_ip_cooldown_blocked.json()["code"], "order_cooldown")
+
+        # Other tables on the exact same restaurant Wi-Fi IP are NOT blocked, and X-Forwarded-For spoofing does not bypass it
+        other_table_wifi_guest = self.client.post(
+            self._orders_url(table="7"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": "innocent-wifi-guest-7"},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(other_table_wifi_guest.status_code, status.HTTP_201_CREATED)
+
+        spoofed_header_attempt = self.client.post(
+            self._orders_url(table="2"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": "incognito-token-5555"},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+            HTTP_X_FORWARDED_FOR="198.51.100.99",
+        )
+        self.assertEqual(spoofed_header_attempt.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        # After 6 hours pass, device can order again
+        TableOrder.objects.filter(restaurant=self.restaurant_a, status=TableOrder.Status.REJECTED).update(
+            completed_at=timezone.now() - timedelta(hours=6, minutes=1)
+        )
+        after_cooldown = self.client.post(
+            self._orders_url(table="2"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": spam_token},
+            format="json",
+            REMOTE_ADDR="203.0.113.10",
+        )
+        self.assertEqual(after_cooldown.status_code, status.HTTP_201_CREATED)
+
+    def test_cancelling_last_accepted_order_removes_empty_bill_and_mark_paid_preserves_pending_orders(self):
+        token = "table-8-guest-token"
+        first_order = self.client.post(
+            self._orders_url(table="8"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": token},
+            format="json",
+        ).json()
+
+        self.client.force_authenticate(user=self.staff_a)
+        self.client.patch(
+            f"/api/staff/orders/{first_order['id']}/status/",
+            {"status": "preparing"},
+            format="json",
+        )
+        self.assertEqual(TableBill.objects.filter(restaurant=self.restaurant_a, table_number="8", status="open").count(), 1)
+
+        # Cancelling the only accepted order deletes the empty ₹0.00 open bill
+        cancel_resp = self.client.patch(
+            f"/api/staff/orders/{first_order['id']}/status/",
+            {"status": "rejected"},
+            format="json",
+        )
+        self.assertEqual(cancel_resp.status_code, status.HTTP_200_OK)
+        self.assertIsNone(cancel_resp.json()["bill"])
+        self.assertEqual(TableBill.objects.filter(restaurant=self.restaurant_a, table_number="8", status="open").count(), 0)
+        self.assertEqual(
+            self.client.get(f"/api/staff/bills/?restaurant={self.restaurant_a.id}&status=open").json(),
+            [],
+        )
+
+        # Place two orders: accept Order A onto a bill while Order B remains pending
+        self.client.force_authenticate(user=None)
+        order_a = self.client.post(
+            self._orders_url(table="8"),
+            {"items": [{"menu_item_id": self.momos.id, "quantity": 1}], "client_token": token},
+            format="json",
+        ).json()
+        order_b = self.client.post(
+            self._orders_url(table="8"),
+            {"items": [{"menu_item_id": self.chow_mein.id, "quantity": 1}], "client_token": token},
+            format="json",
+        ).json()
+
+        self.client.force_authenticate(user=self.staff_a)
+        self.client.patch(
+            f"/api/staff/orders/{order_a['id']}/status/",
+            {"status": "preparing"},
+            format="json",
+        )
+        open_bills = self.client.get(
+            f"/api/staff/bills/?restaurant={self.restaurant_a.id}&status=open"
+        ).json()
+        self.assertEqual(len(open_bills), 1)
+
+        self.client.post(f"/api/staff/bills/{open_bills[0]['id']}/mark-paid/")
+
+        # Order A is closed, while Order B (still pending) remains visible to both guest and kitchen
+        self.assertTrue(TableOrder.objects.get(pk=order_a["id"]).session_closed)
+        self.assertFalse(TableOrder.objects.get(pk=order_b["id"]).session_closed)
+
+        self.client.force_authenticate(user=None)
+        guest_orders = self.client.get(
+            f"{self._orders_url(table='8')}?client_token={token}"
+        ).json()["orders"]
+        self.assertEqual([o["id"] for o in guest_orders], [order_b["id"]])
+
+    def test_staff_history_supports_pagination_and_recent_window(self):
+        for idx in range(3):
+            TableOrder.objects.create(
+                restaurant=self.restaurant_a,
+                order_number=idx + 1,
+                table_number="4",
+                status=TableOrder.Status.SERVED,
+                currency="INR",
+                total_amount=Decimal("100.00"),
+                completed_at=timezone.now(),
+            )
+        old_order = TableOrder.objects.create(
+            restaurant=self.restaurant_a,
+            order_number=99,
+            table_number="4",
+            status=TableOrder.Status.SERVED,
+            currency="INR",
+            total_amount=Decimal("100.00"),
+        )
+        TableOrder.objects.filter(pk=old_order.pk).update(
+            created_at=timezone.now() - timedelta(days=5)
+        )
+
+        self.client.force_authenticate(user=self.staff_a)
+        recent_only = self.client.get(
+            f"/api/staff/orders/?restaurant={self.restaurant_a.id}&status=served"
+        ).json()
+        self.assertEqual(len(recent_only), 3)
+
+        paged = self.client.get(
+            f"/api/staff/orders/?restaurant={self.restaurant_a.id}&status=served&page=1&page_size=2"
+        ).json()
+        self.assertEqual(paged["count"], 3)
+        self.assertEqual(len(paged["results"]), 2)
+
+
+class RealtimeSSETests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        self.staff_a = User.objects.create_user(
+            username="sse_staff_a",
+            email="sse_a@example.com",
+            password="strong-password-123",
+        )
+        self.restaurant = Restaurant.objects.create(
+            name="Stream Bistro",
+            slug="stream-bistro",
+            table_ordering_enabled=True,
+        )
+        self.restaurant.staff.add(self.staff_a)
+        self.category = Category.objects.create(
+            restaurant=self.restaurant,
+            name="Mains",
+            display_order=1,
+        )
+        self.dish = MenuItem.objects.create(
+            restaurant=self.restaurant,
+            category=self.category,
+            name="Noodles",
+            price=Decimal("180.00"),
+            is_available_today=True,
+        )
+
+    def test_local_pubsub_and_sse_stream_formatting(self):
+        from .services.realtime import (
+            public_menu_channel,
+            publish_table_order_event,
+            subscribe_sse_events,
+            table_order_channel,
+        )
+
+        async def _collect():
+            stream = subscribe_sse_events(
+                (
+                    public_menu_channel("stream-bistro"),
+                    table_order_channel("stream-bistro", "5"),
+                ),
+                heartbeat_seconds=1.0,
+                max_events=1,
+            )
+            first = await anext(stream)
+
+            async def _publish():
+                publish_table_order_event(
+                    restaurant_id=self.restaurant.id,
+                    slug="stream-bistro",
+                    table_number="5",
+                    event_type="order_created",
+                    order_id=42,
+                    status="pending",
+                    defer_commit=False,
+                )
+
+            await _publish()
+            second = await anext(stream)
+            await stream.aclose()
+            return first.decode("utf-8"), second.decode("utf-8")
+
+        connected_chunk, order_chunk = asyncio.run(_collect())
+        self.assertIn("event: connected", connected_chunk)
+        self.assertIn("event: order_created", order_chunk)
+        self.assertIn('"order_id":42', order_chunk)
+        self.assertIn('"table_number":"5"', order_chunk)
+
+    def test_sync_wsgi_sse_stream_fallback_yields_incrementally(self):
+        from .services.realtime import (
+            public_menu_channel,
+            publish_menu_updated,
+            subscribe_sse_events_sync,
+        )
+
+        stream = subscribe_sse_events_sync(
+            (public_menu_channel("stream-bistro"),),
+            heartbeat_seconds=1.0,
+            max_events=1,
+        )
+        connected_chunk = next(stream).decode("utf-8")
+        publish_menu_updated(
+            restaurant_id=self.restaurant.id,
+            slug="stream-bistro",
+            reason="sync_test",
+            defer_commit=False,
+        )
+        event_chunk = next(stream).decode("utf-8")
+        stream.close()
+
+        self.assertIn("event: connected", connected_chunk)
+        self.assertIn("event: menu_updated", event_chunk)
+        self.assertIn("sync_test", event_chunk)
+
+    def test_shared_async_redis_hub_reuses_single_connection_across_clients(self):
+        from .services.realtime import public_menu_channel, subscribe_sse_events
+
+        channel = public_menu_channel("stream-bistro")
+        connection_count = 0
+
+        class _FakePubSub:
+            def __init__(self):
+                self.subscribed = set()
+                self.messages = asyncio.Queue()
+
+            async def subscribe(self, *channels):
+                self.subscribed.update(channels)
+
+            async def unsubscribe(self, *channels):
+                self.subscribed.difference_update(channels)
+
+            async def get_message(self, ignore_subscribe_messages=True, timeout=0.15):
+                try:
+                    return await asyncio.wait_for(self.messages.get(), timeout=timeout)
+                except TimeoutError:
+                    return None
+
+            async def aclose(self):
+                return None
+
+        fake_pubsub = _FakePubSub()
+
+        class _FakeRedisClient:
+            def pubsub(self, ignore_subscribe_messages=True):
+                return fake_pubsub
+
+            async def aclose(self):
+                return None
+
+        def _fake_from_url(*args, **kwargs):
+            nonlocal connection_count
+            connection_count += 1
+            return _FakeRedisClient()
+
+        async def _run():
+            s1 = subscribe_sse_events((channel,), heartbeat_seconds=1.0, max_events=1)
+            s2 = subscribe_sse_events((channel,), heartbeat_seconds=1.0, max_events=1)
+            c1 = (await anext(s1)).decode("utf-8")
+            c2 = (await anext(s2)).decode("utf-8")
+
+            await fake_pubsub.messages.put(
+                {
+                    "type": "message",
+                    "channel": channel,
+                    "data": '{"event":"menu_updated","data":{"slug":"stream-bistro"}}',
+                }
+            )
+            m1 = (await anext(s1)).decode("utf-8")
+            m2 = (await anext(s2)).decode("utf-8")
+            await s1.aclose()
+            await s2.aclose()
+            return c1, c2, m1, m2
+
+        with (
+            override_settings(REDIS_URL="redis://localhost:6379/0"),
+            patch("menu.services.realtime.aioredis.from_url", side_effect=_fake_from_url),
+        ):
+            c1, c2, m1, m2 = asyncio.run(_run())
+
+        self.assertEqual(connection_count, 1)
+        self.assertIn("event: connected", c1)
+        self.assertIn("event: connected", c2)
+        self.assertIn("event: menu_updated", m1)
+        self.assertIn("event: menu_updated", m2)
+
+    @patch("menu.services.realtime.publish_event")
+    def test_mutations_publish_realtime_events(self, mock_publish):
+        from .services.realtime import (
+            public_menu_channel,
+            staff_restaurant_channel,
+            table_order_channel,
+        )
+
+        staff_channel = staff_restaurant_channel(self.restaurant.id)
+        table_channel = table_order_channel("stream-bistro", "5")
+        public_channel = public_menu_channel("stream-bistro")
+
+        # 1. Guest submits a table order -> staff + table channels receive order_created
+        create_resp = self.client.post(
+            "/api/menu/stream-bistro/table/5/orders/",
+            {
+                "items": [{"menu_item_id": self.dish.id, "quantity": 1}],
+                "client_token": "guest-sse-token-1234",
+            },
+            format="json",
+        )
+        self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+        order_id = create_resp.json()["id"]
+
+        published_events = [(call.args[0], call.args[1]) for call in mock_publish.call_args_list]
+        self.assertIn((staff_channel, "order_created"), published_events)
+        self.assertIn((table_channel, "order_created"), published_events)
+
+        mock_publish.reset_mock()
+
+        # 2. Staff updates order status -> staff + table channels receive order_updated
+        self.client.force_authenticate(user=self.staff_a)
+        accept_resp = self.client.patch(
+            f"/api/staff/orders/{order_id}/status/",
+            {"status": "preparing"},
+            format="json",
+        )
+        self.assertEqual(accept_resp.status_code, status.HTTP_200_OK)
+        bill_id = accept_resp.json()["bill"]
+        published_events = [(call.args[0], call.args[1]) for call in mock_publish.call_args_list]
+        self.assertIn((staff_channel, "order_updated"), published_events)
+        self.assertIn((table_channel, "order_updated"), published_events)
+
+        mock_publish.reset_mock()
+
+        # 3. Staff marks bill paid -> staff + table channels receive bill_paid
+        paid_resp = self.client.post(f"/api/staff/bills/{bill_id}/mark-paid/")
+        self.assertEqual(paid_resp.status_code, status.HTTP_200_OK)
+        published_events = [(call.args[0], call.args[1]) for call in mock_publish.call_args_list]
+        self.assertIn((staff_channel, "bill_paid"), published_events)
+        self.assertIn((table_channel, "bill_paid"), published_events)
+
+        mock_publish.reset_mock()
+
+        # 4. Bulk availability toggle -> public menu + staff channels receive menu_updated
+        bulk_resp = self.client.post(
+            "/api/staff/items/bulk-availability/",
+            {"item_ids": [self.dish.id], "is_available_today": False},
+            format="json",
+        )
+        self.assertEqual(bulk_resp.status_code, status.HTTP_200_OK)
+        published_events = [(call.args[0], call.args[1]) for call in mock_publish.call_args_list]
+        self.assertIn((public_channel, "menu_updated"), published_events)
+        self.assertIn((staff_channel, "menu_updated"), published_events)
+
+
+class RealtimeEndpointAsyncTests(TransactionTestCase):
+    def setUp(self):
+        cache.clear()
+        self.staff_a = User.objects.create_user(
+            username="async_staff_a",
+            email="async_a@example.com",
+            password="strong-password-123",
+        )
+        self.staff_b = User.objects.create_user(
+            username="async_staff_b",
+            email="async_b@example.com",
+            password="strong-password-123",
+        )
+        self.restaurant = Restaurant.objects.create(
+            name="Async Kitchen",
+            slug="async-kitchen",
+            table_ordering_enabled=True,
+        )
+        self.restaurant.staff.add(self.staff_a)
+
+    async def test_public_and_staff_sse_endpoints_auth_headers_and_stream(self):
+        public_resp = await self.async_client.get("/api/menu/async-kitchen/events/")
+        self.assertEqual(public_resp.status_code, 200)
+        self.assertIn("text/event-stream", public_resp["Content-Type"])
+        self.assertEqual(public_resp["X-Accel-Buffering"], "no")
+        public_stream = public_resp.streaming_content.__aiter__()
+        first_public = (await anext(public_stream)).decode("utf-8")
+        self.assertIn("event: connected", first_public)
+        await public_resp.streaming_content.aclose()
+
+        bad_table_resp = await self.async_client.get("/api/menu/async-kitchen/table/bad!!/events/")
+        self.assertEqual(bad_table_resp.status_code, 400)
+
+        table_resp = await self.async_client.get("/api/menu/async-kitchen/table/5/events/")
+        self.assertEqual(table_resp.status_code, 200)
+        table_stream = table_resp.streaming_content.__aiter__()
+        first_table = (await anext(table_stream)).decode("utf-8")
+        self.assertIn("menu:table:async-kitchen:5", first_table)
+        await table_resp.streaming_content.aclose()
+
+        unauth_staff = await self.async_client.get("/api/staff/events/")
+        self.assertEqual(unauth_staff.status_code, 401)
+
+        token_b = str(AccessToken.for_user(self.staff_b))
+        forbidden_staff = await self.async_client.get(
+            f"/api/staff/events/?restaurant={self.restaurant.id}",
+            headers={"Authorization": f"Bearer {token_b}"},
+        )
+        self.assertEqual(forbidden_staff.status_code, 403)
+
+        token_a = str(AccessToken.for_user(self.staff_a))
+        ok_staff = await self.async_client.get(
+            f"/api/staff/events/?restaurant={self.restaurant.id}",
+            headers={"Authorization": f"Bearer {token_a}"},
+        )
+        self.assertEqual(ok_staff.status_code, 200)
+        self.assertIn("text/event-stream", ok_staff["Content-Type"])
+        staff_stream = ok_staff.streaming_content.__aiter__()
+        first_staff = (await anext(staff_stream)).decode("utf-8")
+        self.assertIn(f"menu:staff:{self.restaurant.id}", first_staff)
+        await ok_staff.streaming_content.aclose()
