@@ -2,12 +2,14 @@ import re
 
 from rest_framework import serializers
 
-from .models import Category, MenuItem, Restaurant
+from .models import Category, MenuItem, Restaurant, TableBill, TableOrder, TableOrderItem
 from .services.cloudinary_service import BRANDING_SLOTS
 
 _CURRENCY_CODE_RE = re.compile(r"^[A-Z]{3}$")
 MAX_RESTAURANT_DESCRIPTION_LENGTH = 500
 MAX_RESTAURANT_DESCRIPTION_LINES = 5
+MAX_ORDER_NOTE_LENGTH = 300
+MAX_ORDER_TOTAL_QUANTITY = 50
 
 
 class _AssignedChoicesMixin:
@@ -53,6 +55,7 @@ class StaffRestaurantSerializer(serializers.ModelSerializer):
             "currency",
             "is_active",
             "is_open",
+            "table_ordering_enabled",
             "subscription_tier",
             "plan_status",
             "plan_ended",
@@ -332,6 +335,7 @@ class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
             "description",
             "currency",
             "is_open",
+            "table_ordering_enabled",
             "subscription_tier",
             "is_paid",
             "show_branding",
@@ -351,3 +355,155 @@ class PublicRestaurantMenuSerializer(serializers.ModelSerializer):
             for field in ("logo_url", "banner_desktop_url", "banner_mobile_url", "banner_alt"):
                 data[field] = ""
         return data
+
+
+class TableOrderItemSerializer(serializers.ModelSerializer):
+    """Serialized line item for customer tracking, kitchen tickets, and table bills."""
+
+    line_total = serializers.DecimalField(max_digits=10, decimal_places=2, read_only=True)
+
+    class Meta:
+        model = TableOrderItem
+        fields = (
+            "id",
+            "menu_item",
+            "item_name",
+            "dietary_type",
+            "unit_price",
+            "quantity",
+            "line_total",
+        )
+        read_only_fields = fields
+
+
+class TableOrderSerializer(serializers.ModelSerializer):
+    """Serialized table order with itemized dishes for kitchen and customer status tracking."""
+
+    items = TableOrderItemSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = TableOrder
+        fields = (
+            "id",
+            "restaurant",
+            "bill",
+            "order_number",
+            "table_number",
+            "status",
+            "customer_note",
+            "currency",
+            "total_amount",
+            "items",
+            "acknowledged_at",
+            "completed_at",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+
+class TableBillSummarySerializer(serializers.ModelSerializer):
+    """Compact running bill summary returned on customer table order queries."""
+
+    class Meta:
+        model = TableBill
+        fields = (
+            "id",
+            "table_number",
+            "status",
+            "currency",
+            "total_amount",
+            "paid_at",
+            "created_at",
+            "updated_at",
+        )
+        read_only_fields = fields
+
+
+class TableBillSerializer(serializers.ModelSerializer):
+    """Full table bill serializer including accepted orders for staff billing."""
+
+    orders = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TableBill
+        fields = (
+            "id",
+            "restaurant",
+            "table_number",
+            "status",
+            "currency",
+            "total_amount",
+            "paid_at",
+            "created_at",
+            "updated_at",
+            "orders",
+        )
+        read_only_fields = fields
+
+    def get_orders(self, obj: TableBill):
+        accepted_orders = [
+            order for order in obj.orders.all() if order.status != TableOrder.Status.REJECTED
+        ]
+        return TableOrderSerializer(accepted_orders, many=True).data
+
+
+class PublicTableOrderItemInputSerializer(serializers.Serializer):
+    """One dish + quantity line submitted by a customer at a table."""
+
+    menu_item_id = serializers.IntegerField(min_value=1)
+    quantity = serializers.IntegerField(min_value=1, max_value=50)
+
+
+class PublicTableOrderCreateSerializer(serializers.Serializer):
+    """Validated payload for placing a customer order from a table QR menu."""
+
+    items = PublicTableOrderItemInputSerializer(many=True, allow_empty=False)
+    customer_note = serializers.CharField(
+        max_length=MAX_ORDER_NOTE_LENGTH,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    client_token = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+    idempotency_key = serializers.CharField(
+        max_length=64,
+        required=False,
+        allow_blank=True,
+        default="",
+    )
+
+    def validate_customer_note(self, value: str) -> str:
+        return value.strip()
+
+    def validate_client_token(self, value: str) -> str:
+        return value.strip()
+
+    def validate_idempotency_key(self, value: str) -> str:
+        return value.strip()
+
+    def validate_items(self, value):
+        total_qty = sum(entry["quantity"] for entry in value)
+        if total_qty > MAX_ORDER_TOTAL_QUANTITY:
+            raise serializers.ValidationError(
+                f"You can order at most {MAX_ORDER_TOTAL_QUANTITY} items per order."
+            )
+        return value
+
+
+class StaffOrderStatusSerializer(serializers.Serializer):
+    """Staff workflow transition payload for kitchen order tickets."""
+
+    status = serializers.ChoiceField(
+        choices=(
+            TableOrder.Status.PREPARING,
+            TableOrder.Status.READY,
+            TableOrder.Status.SERVED,
+            TableOrder.Status.REJECTED,
+        )
+    )
