@@ -1,10 +1,12 @@
 from datetime import timedelta
 from decimal import Decimal
+import re
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.core.validators import MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models import Sum
 from django.utils import timezone
 from django.utils.text import slugify
 
@@ -101,6 +103,7 @@ class Restaurant(TimeStampedModel):
     currency = models.CharField(max_length=10, default="INR")
     is_active = models.BooleanField(default=True)
     is_open = models.BooleanField(default=True)
+    table_ordering_enabled = models.BooleanField(default=True)
     subscription_tier = models.CharField(
         max_length=20,
         choices=SubscriptionTier.choices,
@@ -432,3 +435,188 @@ class DailyVisitorFingerprint(models.Model):
 
     def __str__(self) -> str:
         return f"{self.restaurant_id}:{self.date}:{self.visitor_hash[:8]}"
+
+
+_TABLE_NUMBER_RE = re.compile(r"^[A-Za-z0-9-]+$")
+MAX_TABLE_NUMBER_LENGTH = 20
+
+
+def normalize_table_number(raw_value: str | None) -> str:
+    """Normalize and validate a table identifier (1-20 alphanumeric/dash chars)."""
+    normalized = (raw_value or "").strip().upper()
+    if not normalized or len(normalized) > MAX_TABLE_NUMBER_LENGTH:
+        raise ValidationError(
+            f"Table number must be between 1 and {MAX_TABLE_NUMBER_LENGTH} characters."
+        )
+    if not _TABLE_NUMBER_RE.fullmatch(normalized):
+        raise ValidationError("Table number may only contain letters, numbers, and hyphens.")
+    return normalized
+
+
+class TableBill(TimeStampedModel):
+    """Open or paid running bill aggregating accepted orders for one restaurant table."""
+
+    class Status(models.TextChoices):
+        OPEN = "open", "Open"
+        PAID = "paid", "Paid"
+
+    restaurant = models.ForeignKey(
+        Restaurant,
+        on_delete=models.CASCADE,
+        related_name="table_bills",
+    )
+    table_number = models.CharField(max_length=MAX_TABLE_NUMBER_LENGTH)
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.OPEN,
+    )
+    currency = models.CharField(max_length=10, default="INR")
+    total_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-created_at"]
+        indexes = [
+            models.Index(
+                fields=["restaurant", "table_number", "status"],
+                name="table_bill_lookup_idx",
+            )
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "table_number"],
+                condition=models.Q(status="open"),
+                name="unique_open_bill_per_table",
+            )
+        ]
+
+    def recalculate_total(self) -> Decimal:
+        """Recompute simple-sum bill total from non-rejected linked orders."""
+        aggregated = (
+            self.orders.exclude(status=TableOrder.Status.REJECTED)
+            .aggregate(total=Sum("total_amount"))
+            .get("total")
+        )
+        self.total_amount = aggregated if aggregated is not None else Decimal("0.00")
+        self.save(update_fields=["total_amount", "updated_at"])
+        return self.total_amount
+
+    def __str__(self) -> str:
+        return f"{self.restaurant.name} · Table {self.table_number} ({self.get_status_display()})"
+
+
+class TableOrder(TimeStampedModel):
+    """Customer order submitted from a table QR link and routed to the kitchen."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "New"
+        PREPARING = "preparing", "Preparing"
+        READY = "ready", "Ready"
+        SERVED = "served", "Served"
+        REJECTED = "rejected", "Rejected"
+
+    restaurant = models.ForeignKey(
+        Restaurant,
+        on_delete=models.CASCADE,
+        related_name="table_orders",
+    )
+    bill = models.ForeignKey(
+        TableBill,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="orders",
+    )
+    order_number = models.PositiveIntegerField()
+    table_number = models.CharField(max_length=MAX_TABLE_NUMBER_LENGTH)
+    status = models.CharField(
+        max_length=16,
+        choices=Status.choices,
+        default=Status.PENDING,
+    )
+    customer_note = models.TextField(blank=True)
+    client_token = models.CharField(max_length=64, blank=True, db_index=True)
+    client_ip_hash = models.CharField(max_length=32, blank=True, db_index=True)
+    session_closed = models.BooleanField(default=False)
+    idempotency_key = models.CharField(max_length=64, blank=True)
+    currency = models.CharField(max_length=10, default="INR")
+    total_amount = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(
+                fields=["restaurant", "status", "created_at"],
+                name="order_rest_status_idx",
+            ),
+            models.Index(
+                fields=["restaurant", "table_number", "created_at"],
+                name="order_rest_table_idx",
+            ),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["restaurant", "order_number"],
+                name="unique_order_number_per_restaurant",
+            ),
+            models.UniqueConstraint(
+                fields=["restaurant", "idempotency_key"],
+                condition=~models.Q(idempotency_key=""),
+                name="unique_order_idempotency_per_restaurant",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"#{self.order_number} · Table {self.table_number} ({self.restaurant.name})"
+
+
+class TableOrderItem(TimeStampedModel):
+    """Line-item snapshot of a dish ordered in a TableOrder."""
+
+    order = models.ForeignKey(
+        TableOrder,
+        on_delete=models.CASCADE,
+        related_name="items",
+    )
+    menu_item = models.ForeignKey(
+        MenuItem,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="table_order_items",
+    )
+    item_name = models.CharField(max_length=150)
+    dietary_type = models.CharField(
+        max_length=10,
+        choices=MenuItem.DietaryType.choices,
+        default=MenuItem.DietaryType.VEG,
+    )
+    unit_price = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    quantity = models.PositiveSmallIntegerField(
+        validators=[MinValueValidator(1), MaxValueValidator(50)]
+    )
+
+    class Meta:
+        ordering = ["id"]
+
+    @property
+    def line_total(self) -> Decimal:
+        return self.unit_price * self.quantity
+
+    def __str__(self) -> str:
+        return f"{self.quantity}x {self.item_name}"

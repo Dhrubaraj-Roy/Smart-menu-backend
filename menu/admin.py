@@ -5,7 +5,16 @@ from django.db.models import Count, Q, Sum
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from .models import Category, DailyVisitorFingerprint, MenuItem, Restaurant, RestaurantDailyStats
+from .models import (
+    Category,
+    DailyVisitorFingerprint,
+    MenuItem,
+    Restaurant,
+    RestaurantDailyStats,
+    TableBill,
+    TableOrder,
+    TableOrderItem,
+)
 
 
 def _summarize_stats_window(start_date, end_date) -> dict:
@@ -225,3 +234,44 @@ class MenuItemAdmin(admin.ModelAdmin):
     list_editable = ("is_available_today", "is_special", "is_active")
     search_fields = ("name", "description", "restaurant__name", "category__name")
     ordering = ("restaurant", "category", "display_order", "name")
+
+
+class TableOrderItemInline(admin.TabularInline):
+    model = TableOrderItem
+    extra = 0
+    readonly_fields = ("menu_item", "item_name", "dietary_type", "unit_price", "quantity")
+
+
+@admin.register(TableOrder)
+class TableOrderAdmin(admin.ModelAdmin):
+    list_display = (
+        "order_number",
+        "restaurant",
+        "table_number",
+        "status",
+        "total_amount",
+        "currency",
+        "session_closed",
+        "created_at",
+    )
+    list_filter = ("status", "session_closed", "restaurant")
+    search_fields = ("restaurant__name", "table_number", "customer_note")
+    inlines = (TableOrderItemInline,)
+    ordering = ("-created_at",)
+
+
+@admin.register(TableBill)
+class TableBillAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "restaurant",
+        "table_number",
+        "status",
+        "total_amount",
+        "currency",
+        "paid_at",
+        "created_at",
+    )
+    list_filter = ("status", "restaurant")
+    search_fields = ("restaurant__name", "table_number")
+    ordering = ("-updated_at",)

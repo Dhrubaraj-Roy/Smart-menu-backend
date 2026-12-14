@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sentry_sdk
 from django.core.exceptions import ImproperlyConfigured
+from sentry_sdk.consts import DEFAULT_OPTIONS
 from sentry_sdk.integrations.django import DjangoIntegration
 
 
@@ -32,12 +33,21 @@ def init_sentry(
     if not normalized_dsn:
         return False
 
-    sentry_sdk.init(
-        dsn=normalized_dsn,
-        integrations=[DjangoIntegration()],
-        environment=environment,
-        release=release,
-        traces_sample_rate=traces_sample_rate,
-        send_default_pii=False,
-    )
+    options: dict = {
+        "dsn": normalized_dsn,
+        "integrations": [DjangoIntegration()],
+        "environment": environment,
+        "release": release,
+        "traces_sample_rate": traces_sample_rate,
+    }
+    if "data_collection" in DEFAULT_OPTIONS:
+        options["data_collection"] = {
+            "user_info": False,
+            "cookies": {"mode": "off"},
+            "http_bodies": [],
+        }
+    elif "send_default_pii" in DEFAULT_OPTIONS:
+        options["send_default_pii"] = False
+
+    sentry_sdk.init(**options)
     return True
