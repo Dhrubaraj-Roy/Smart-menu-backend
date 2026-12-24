@@ -92,6 +92,11 @@ python manage.py test
 # table ordering, billing, cooldowns, SSE Pub/Sub & auth scoping, and tenant isolation
 ```
 
+### 3. Staging & Preview Environment (`dev` branch)
+
+Every change lands on `dev` first and deploys to an isolated **Render** ASGI staging service paired with a copy-on-write **Neon PostgreSQL `dev` branch** and **Cloudflare Workers Preview** frontend.
+Schema migrations, Django Admin updates, and CORS/CSRF rules are verified end-to-end without touching production data before promoting `dev` → `production`.
+
 ## Why This API Exists
 
 ### #1: Zero-DB-Query Public QR Menus Under Dinner-Rush Traffic
